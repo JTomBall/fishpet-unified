@@ -3226,7 +3226,7 @@ ipcMain.handle('pet:name-get', () => ({ ok: true, name: getPetName(), isCustom: 
 ipcMain.handle('pet:name-set', (_e, raw) => applyPetName(raw));
 const VERSION_QUERY_PATTERN = /^(?!.*(?:windows|win1[01]|操作系统|系统版本|显卡|驱动|bios|主板|python|node\.?js|java|chrome|edge|浏览器|微信|qq|游戏|steam|手机|ios|android|安卓|deepseek|glm|模型|dsh)).*(?:版本号|什么版本|哪个版本|哪一?个?版本|几版本|当前版本|现在.*版本|你是(?:第)?几版|你现在(?:第)?几版|大肥鱼(?:现在)?(?:第)?几版|你是(?:什么|哪个)版|查一?下?版本|看看版本|(?:是不是|是否|有没有|你是|这是|现在是).{0,4}最新版|你.*version|\bversion\b)/i;
 function getPetVersionInfo() {
-  let raw = '1.2';
+  let raw = '1.4';
   try {
     const p = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
     if (p && p.version) raw = String(p.version).trim();
@@ -6091,7 +6091,7 @@ const migrationWizard = createMigrationWizardController({
     }
     petPrefs.unifiedMigrationWizardDone = true;
     savePrefs();
-    const needsRestart = targetMode !== prevMode || credentialsChanged || Boolean(p.addonsInstalled);
+    const needsRestart = targetMode !== prevMode || credentialsChanged || Boolean(p.addonsInstalled || p.addonsChanged);
     log('migration-wizard applied mode=' + targetMode + ' prev=' + prevMode + ' addonsInstalled=' + Boolean(p.addonsInstalled) + ' restart=' + needsRestart);
     if (needsRestart) {
       setTimeout(() => {

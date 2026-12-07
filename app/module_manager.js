@@ -10,7 +10,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { spawn } = require('child_process');
+const { spawn, execFileSync } = require('child_process');
 const { pipeline } = require('stream/promises');
 
 const RELEASE_API_URL = 'https://api.github.com/repos/JTomBall/fishpet-unified/releases/latest';
@@ -142,6 +142,35 @@ function isZipFile(filePath) {
   }
 }
 
+function stopProcessesUnderDir(targetDir) {
+  try {
+    const full = path.resolve(targetDir).replace(/\\+$/, '') + '\\';
+    const ps = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    const esc = full.replace(/'/g, "''");
+    const cmd = `$f='${esc}'; $c=@(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($f,[StringComparison]::OrdinalIgnoreCase) }); if($c.Count){ Stop-Process -Id ($c.ProcessId) -Force -ErrorAction SilentlyContinue }`;
+    execFileSync(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', cmd], {
+      windowsHide: true,
+      timeout: 8000,
+      stdio: 'ignore',
+    });
+  } catch {}
+}
+
+async function rmWithRetry(targetPath, retries = 4) {
+  let lastErr = null;
+  for (let i = 0; i < retries; i++) {
+    try {
+      if (!fs.existsSync(targetPath)) return true;
+      fs.rmSync(targetPath, { recursive: true, force: true });
+      return true;
+    } catch (err) {
+      lastErr = err;
+      await new Promise((r) => setTimeout(r, 350));
+    }
+  }
+  throw lastErr || new Error('rm-failed');
+}
+
 async function expandZipToDir(zipPath, destDir) {
   const ps = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   const esc = (v) => String(v).replace(/'/g, "''");
@@ -264,21 +293,33 @@ function createModuleManager({ rootDir, log = () => {}, fetchImpl = globalThis.f
     }
   }
 
-  function uninstall(id) {
+  async function uninstall(id) {
     const addon = ADDON_CATALOG.find((a) => a.id === id);
     if (!addon) return { ok: false, error: 'unknown-addon' };
     if (busy.has(id)) return { ok: false, error: 'addon-busy' };
+    busy.add(id);
     try {
+      // Stop any running helper binaries inside the addon folder (e.g., fishpet-sensor.exe) before deletion
       for (const rel of addon.ownedPaths) {
         const target = path.join(root, rel);
         if (fs.existsSync(target)) {
-          fs.rmSync(target, { recursive: true, force: true });
+          const stat = fs.statSync(target);
+          if (stat.isDirectory()) stopProcessesUnderDir(target);
+        }
+      }
+      await new Promise((r) => setTimeout(r, 250));
+      for (const rel of addon.ownedPaths) {
+        const target = path.join(root, rel);
+        if (fs.existsSync(target)) {
+          await rmWithRetry(target);
         }
       }
       log(`addon uninstall ok id=${id}`);
       return { ok: true, id, installed: isInstalled(addon), needsRestart: true, addons: list() };
     } catch (err) {
       return { ok: false, error: (err && err.message) || 'uninstall-failed' };
+    } finally {
+      busy.delete(id);
     }
   }
 
