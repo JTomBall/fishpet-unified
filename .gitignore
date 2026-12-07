@@ -1,0 +1,7 @@
+# Built-in distribution key is packaged only into release archives, never committed to git
+app/private/
+*.bak
+*.bak*
+*.bench-backup
+node_modules/
+.DS_Store
