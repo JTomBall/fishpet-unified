@@ -1,0 +1,320 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>大肥鱼统合版 · 迁移模式向导</title>
+<style>
+  :root {
+    --bg-a: #f2f9ff;
+    --bg-b: #e8f5f3;
+    --card: rgba(255,255,255,0.88);
+    --ink: #1e3746;
+    --ink-2: #557080;
+    --accent: #2c8fb5;
+    --accent-soft: rgba(44,143,181,0.12);
+    --border: rgba(44,143,181,0.22);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 18px 20px 16px;
+    font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif;
+    color: var(--ink);
+    background: linear-gradient(155deg, var(--bg-a), var(--bg-b));
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .hero {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 14px 16px;
+  }
+  .hero h1 {
+    margin: 0 0 6px;
+    font-size: 17px;
+    color: #164b63;
+  }
+  .hero p {
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 1.55;
+    color: var(--ink-2);
+  }
+  .badge {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 700;
+    background: var(--accent-soft);
+    color: var(--accent);
+    margin-bottom: 6px;
+  }
+  .cards {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .mode-card {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 11px 13px;
+    border-radius: 12px;
+    background: var(--card);
+    border: 1.5px solid rgba(44,143,181,0.18);
+    cursor: pointer;
+    transition: border-color .15s, background .15s, box-shadow .15s;
+  }
+  .mode-card:hover { border-color: rgba(44,143,181,0.45); }
+  .mode-card.active {
+    border-color: var(--accent);
+    background: #ffffff;
+    box-shadow: 0 4px 14px rgba(44,143,181,0.12);
+  }
+  .mode-card input[type="radio"] {
+    margin-top: 3px;
+    accent-color: var(--accent);
+  }
+  .mode-body { flex: 1; min-width: 0; }
+  .mode-title {
+    font-size: 13.5px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .cur-pill {
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: #e1f4ec;
+    color: #1f7a58;
+  }
+  .mode-desc {
+    margin-top: 3px;
+    font-size: 11.8px;
+    line-height: 1.45;
+    color: var(--ink-2);
+  }
+  .extra-fields {
+    margin-top: 8px;
+    display: none;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .extra-fields.show { display: flex; }
+  .extra-fields input {
+    width: 100%;
+    padding: 7px 9px;
+    border: 1px solid rgba(44,143,181,0.28);
+    border-radius: 8px;
+    font-size: 12px;
+    outline: none;
+    background: #fbfeff;
+  }
+  .extra-fields input:focus { border-color: var(--accent); }
+  .tip-box {
+    background: rgba(255, 248, 228, 0.9);
+    border: 1px solid rgba(220, 175, 70, 0.38);
+    border-radius: 10px;
+    padding: 9px 12px;
+    font-size: 11.8px;
+    line-height: 1.5;
+    color: #6b4e16;
+  }
+  .footer {
+    margin-top: auto;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding-top: 4px;
+  }
+  #statusText {
+    font-size: 11.8px;
+    color: var(--ink-2);
+    flex: 1;
+  }
+  .btns { display: flex; gap: 8px; }
+  button {
+    border: none;
+    border-radius: 10px;
+    padding: 8px 15px;
+    font-size: 12.5px;
+    font-weight: 700;
+    cursor: pointer;
+    font-family: inherit;
+  }
+  .btn-secondary {
+    background: rgba(44,143,181,0.12);
+    color: #1f5c75;
+  }
+  .btn-primary {
+    background: linear-gradient(135deg, #339bc2, #257ea0);
+    color: #fff;
+  }
+  button:disabled { opacity: 0.6; cursor: not-allowed; }
+</style>
+</head>
+<body>
+  <div class="hero">
+    <div class="badge" id="originBadge">已完成迁移 · 统合版 Unified</div>
+    <h1>欢迎升级到大肥鱼 · 统合版</h1>
+    <p id="originDesc">你原有的提醒记录、语音配置与个人数据已完整保留。请选择接下来要使用的聊天内核（继续沿用原模式或切换为其他模式）：</p>
+  </div>
+
+  <div class="cards" id="modeCards">
+    <label class="mode-card" data-mode="glm">
+      <input type="radio" name="mode" value="glm">
+      <div class="mode-body">
+        <div class="mode-title">
+          GLM 免费内置版
+          <span class="cur-pill" id="curPill-glm" hidden>当前模式</span>
+        </div>
+        <div class="mode-desc">沿用内置智谱 GLM 免费接口（glm-4.5-flash + 视觉理解），无需配置开箱即聊；也可填个人 Key 优先覆盖。</div>
+        <div class="extra-fields" id="fields-glm">
+          <input id="glmKeyInput" type="password" placeholder="可选：个人智谱 API Key（留空直接使用内置免费接口）">
+        </div>
+      </div>
+    </label>
+
+    <label class="mode-card" data-mode="dsh">
+      <input type="radio" name="mode" value="dsh">
+      <div class="mode-body">
+        <div class="mode-title">
+          DSH 桥接版（原 PUB 模式）
+          <span class="cur-pill" id="curPill-dsh" hidden>当前模式</span>
+        </div>
+        <div class="mode-desc">自动发现并连接本机 DeepSeek Harness，支持工作区联动、任务进度展示与情绪记忆插件。</div>
+      </div>
+    </label>
+
+    <label class="mode-card" data-mode="api">
+      <input type="radio" name="mode" value="api">
+      <div class="mode-body">
+        <div class="mode-title">
+          自定义 API 直连（OpenAI 兼容）
+          <span class="cur-pill" id="curPill-api" hidden>当前模式</span>
+        </div>
+        <div class="mode-desc">自由接入 DeepSeek / OpenAI / 智谱等任意 OpenAI 兼容接口，密钥仅保存在本机。</div>
+        <div class="extra-fields" id="fields-api">
+          <input id="apiEndpointInput" type="text" placeholder="API 地址，如 https://api.deepseek.com/v1/chat/completions">
+          <input id="apiKeyInput" type="password" placeholder="API Key（留空保留已保存密钥）">
+          <input id="apiModelInput" type="text" placeholder="模型名称，如 deepseek-chat">
+        </div>
+      </div>
+    </label>
+  </div>
+
+  <div class="tip-box">
+    💡 <b>随时可以反悔切换：</b>无论现在选择继续使用还是更换模式，之后随时都可以在桌宠 <b>设置 → 连接与更新 → 聊天连接方式</b> 里一键互切，并在 <b>设置 → 云端功能模块</b> 按需安装或卸载 DSH 插件 / 手机推送 / 硬件传感 / 云同步。
+  </div>
+
+  <div class="footer">
+    <div id="statusText"></div>
+    <div class="btns">
+      <button type="button" class="btn-secondary" id="keepBtn">保持当前模式</button>
+      <button type="button" class="btn-primary" id="applyBtn">确认使用</button>
+    </div>
+  </div>
+
+<script>
+(async function () {
+  const originBadge = document.getElementById('originBadge');
+  const originDesc = document.getElementById('originDesc');
+  const statusText = document.getElementById('statusText');
+  const keepBtn = document.getElementById('keepBtn');
+  const applyBtn = document.getElementById('applyBtn');
+  const glmKeyInput = document.getElementById('glmKeyInput');
+  const apiEndpointInput = document.getElementById('apiEndpointInput');
+  const apiKeyInput = document.getElementById('apiKeyInput');
+  const apiModelInput = document.getElementById('apiModelInput');
+
+  let initialMode = 'glm';
+  let selectedMode = 'glm';
+
+  function updateUI() {
+    document.querySelectorAll('.mode-card').forEach((card) => {
+      const m = card.getAttribute('data-mode');
+      const active = m === selectedMode;
+      card.classList.toggle('active', active);
+      const radio = card.querySelector('input[type="radio"]');
+      if (radio) radio.checked = active;
+    });
+    document.getElementById('fields-glm').classList.toggle('show', selectedMode === 'glm');
+    document.getElementById('fields-api').classList.toggle('show', selectedMode === 'api');
+    const changed = selectedMode !== initialMode;
+    applyBtn.textContent = changed ? '切换模式并重启' : '继续使用当前模式';
+  }
+
+  document.querySelectorAll('.mode-card').forEach((card) => {
+    card.addEventListener('click', (e) => {
+      if (e.target && e.target.tagName === 'INPUT' && e.target.type !== 'radio') return;
+      selectedMode = card.getAttribute('data-mode') || 'glm';
+      updateUI();
+    });
+  });
+
+  try {
+    const st = await window.migrationWizard.getState();
+    if (st && st.ok) {
+      initialMode = st.mode || 'glm';
+      selectedMode = initialMode;
+      const pill = document.getElementById('curPill-' + initialMode);
+      if (pill) pill.hidden = false;
+      if (st.origin === 'glm') {
+        originBadge.textContent = '已从「本地 GLM 版」平滑迁移至统合版';
+        originDesc.textContent = '你的 GLM 设置、提醒与语音配置已完整保留。你可以继续使用 GLM 免费内置版，或借此切换到 DSH 桥接 / 自定义 API：';
+      } else if (st.origin === 'pub') {
+        originBadge.textContent = '已从「公共版（PUB）」平滑迁移至统合版';
+        originDesc.textContent = '你的 DSH/API 设置、提醒与语音配置已完整保留。你可以继续使用原模式，或随时切换为 GLM 免费内置版：';
+      }
+      if (st.endpoint) apiEndpointInput.value = st.endpoint;
+      if (st.model) apiModelInput.value = st.model;
+      else apiModelInput.value = 'deepseek-chat';
+      if (!apiEndpointInput.value) apiEndpointInput.value = 'https://api.deepseek.com/v1/chat/completions';
+    }
+  } catch (e) {}
+  updateUI();
+
+  keepBtn.addEventListener('click', async () => {
+    keepBtn.disabled = true;
+    applyBtn.disabled = true;
+    statusText.textContent = '已保持当前模式，祝你使用愉快~';
+    await window.migrationWizard.skip();
+  });
+
+  applyBtn.addEventListener('click', async () => {
+    keepBtn.disabled = true;
+    applyBtn.disabled = true;
+    statusText.textContent = '正在保存配置…';
+    const payload = {
+      mode: selectedMode,
+      endpoint: apiEndpointInput.value.trim(),
+      apiKey: selectedMode === 'glm' ? glmKeyInput.value.trim() : apiKeyInput.value.trim(),
+      model: apiModelInput.value.trim(),
+    };
+    const res = await window.migrationWizard.apply(payload);
+    if (!res || !res.ok) {
+      keepBtn.disabled = false;
+      applyBtn.disabled = false;
+      const errMap = {
+        'missing-endpoint': '请填写自定义 API 地址',
+        'endpoint-https': 'API 地址必须以 https:// 开头',
+        'missing-key': '请填写 API Key',
+      };
+      statusText.textContent = '保存失败：' + (errMap[res && res.error] || (res && res.error) || '未知错误');
+      return;
+    }
+    statusText.textContent = res.restarting ? '模式已切换，桌宠即将重启生效…' : '已确认，随时可在设置里自由切换~';
+  });
+})();
+</script>
+</body>
+</html>

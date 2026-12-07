@@ -40,6 +40,7 @@ const { AgentTransport: GlmAgentTransport } = require('./glm_agent_transport');
 const glmDefaults = require('./glm_defaults');
 const { createModuleManager } = require('./module_manager');
 const { createWhatsNewController } = require('./whats_new');
+const { createMigrationWizardController } = require('./migration_wizard');
 const { createAgentState, reduceAgentState } = require('./agent_state');
 const { createActivityMonitor } = require('./activity_monitor');
 const { createVoiceTts } = require('./voice_tts');
@@ -3216,7 +3217,7 @@ ipcMain.handle('pet:name-get', () => ({ ok: true, name: getPetName(), isCustom: 
 ipcMain.handle('pet:name-set', (_e, raw) => applyPetName(raw));
 const VERSION_QUERY_PATTERN = /^(?!.*(?:windows|win1[01]|操作系统|系统版本|显卡|驱动|bios|主板|python|node\.?js|java|chrome|edge|浏览器|微信|qq|游戏|steam|手机|ios|android|安卓|deepseek|glm|模型|dsh)).*(?:版本号|什么版本|哪个版本|哪一?个?版本|几版本|当前版本|现在.*版本|你是(?:第)?几版|你现在(?:第)?几版|大肥鱼(?:现在)?(?:第)?几版|你是(?:什么|哪个)版|查一?下?版本|看看版本|(?:是不是|是否|有没有|你是|这是|现在是).{0,4}最新版|你.*version|\bversion\b)/i;
 function getPetVersionInfo() {
-  let raw = '1.0';
+  let raw = '1.1';
   try {
     const p = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
     if (p && p.version) raw = String(p.version).trim();
@@ -6000,6 +6001,104 @@ const whatsNew = createWhatsNewController({
   log,
 });
 
+function detectLegacyMigrationOrigin() {
+  const override = String(process.env.PET_MIGRATION_ORIGIN || '').trim().toLowerCase();
+  if (override === 'glm' || override === 'pub') return override;
+  if (/^FishPet-GLM$/i.test(INSTALL_ROOT_NAME)) return 'glm';
+  if (/^FishPet$/i.test(INSTALL_ROOT_NAME)) return 'pub';
+  return '';
+}
+
+function shouldShowMigrationWizard() {
+  const origin = detectLegacyMigrationOrigin();
+  if (!origin) return false;
+  return Boolean(!petPrefs || petPrefs.unifiedMigrationWizardDone !== true);
+}
+
+const migrationWizard = createMigrationWizardController({
+  appDir: __dirname,
+  BrowserWindow,
+  ipcMain,
+  getPort: () => PORT,
+  getState: () => {
+    let config = {};
+    try { config = readJsonFile(AGENT_CONFIG_FILE) || {}; } catch {}
+    const mode = resolveActiveChatMode(config);
+    const glm = config.glm && typeof config.glm === 'object' ? config.glm : null;
+    return {
+      origin: detectLegacyMigrationOrigin() || 'glm',
+      mode,
+      endpoint: glm ? String(glm.endpoint || '') : '',
+      model: glm ? String(glm.model || '') : '',
+      hasKey: Boolean(glm && glm.apiKey),
+    };
+  },
+  onApply: async (payload) => {
+    const p = payload && typeof payload === 'object' ? payload : {};
+    const targetMode = p.mode === 'dsh' ? 'dsh' : (p.mode === 'api' ? 'api' : 'glm');
+    let config = {};
+    try { config = readJsonFile(AGENT_CONFIG_FILE) || {}; } catch {}
+    const prevMode = activeChatMode;
+    const prevKey = config.glm && config.glm.apiKey ? String(config.glm.apiKey).trim() : '';
+    let credentialsChanged = false;
+    config.mode = targetMode;
+    if (targetMode === 'api') {
+      const endpoint = String(p.endpoint || '').trim();
+      const apiKey = String(p.apiKey || '').trim() || prevKey;
+      const model = String(p.model || '').trim() || 'deepseek-chat';
+      if (!endpoint) return { ok: false, error: 'missing-endpoint' };
+      if (!/^https:\/\//i.test(endpoint)) return { ok: false, error: 'endpoint-https' };
+      if (!apiKey) return { ok: false, error: 'missing-key' };
+      const prevEp = config.glm && config.glm.endpoint ? String(config.glm.endpoint) : '';
+      const prevModel = config.glm && config.glm.model ? String(config.glm.model) : '';
+      if (endpoint !== prevEp || apiKey !== prevKey || model !== prevModel) credentialsChanged = true;
+      config.glm = { endpoint, apiKey, model };
+    } else if (targetMode === 'glm') {
+      const personalKey = String(p.apiKey || '').trim();
+      if (personalKey && personalKey !== prevKey) credentialsChanged = true;
+      if (personalKey) {
+        config.glm = { endpoint: glmDefaults.officialEndpoint, apiKey: personalKey };
+      } else if (prevMode !== 'glm') {
+        delete config.glm;
+      }
+    } else {
+      delete config.glm;
+    }
+    try {
+      fs.mkdirSync(path.dirname(AGENT_CONFIG_FILE), { recursive: true });
+      fs.writeFileSync(AGENT_CONFIG_FILE, JSON.stringify(config, null, 2) + '\n', 'utf8');
+    } catch (err) {
+      return { ok: false, error: (err && err.message) || 'write-failed' };
+    }
+    petPrefs.unifiedMigrationWizardDone = true;
+    savePrefs();
+    const needsRestart = targetMode !== prevMode || credentialsChanged;
+    log('migration-wizard applied mode=' + targetMode + ' prev=' + prevMode + ' restart=' + needsRestart);
+    if (needsRestart) {
+      setTimeout(() => {
+        try { restartPetApp('migration-wizard'); } catch { app.relaunch(); app.quit(); }
+      }, 650);
+    } else {
+      const modeName = targetMode === 'glm' ? 'GLM 免费内置' : (targetMode === 'api' ? '自定义 API 直连' : 'DSH 桥接');
+      try { emitChatTurn('已升级到大肥鱼统合版，当前继续使用「' + modeName + '」模式~ 以后随时都可以在「设置 → 连接与更新 → 聊天连接方式」里自由切换哦！'); } catch {}
+    }
+    return { ok: true, mode: targetMode, restarting: needsRestart };
+  },
+  onSkip: () => {
+    petPrefs.unifiedMigrationWizardDone = true;
+    savePrefs();
+    log('migration-wizard kept current mode=' + activeChatMode);
+    const modeName = activeChatMode === 'glm' ? 'GLM 免费内置' : (activeChatMode === 'api' ? '自定义 API 直连' : 'DSH 桥接');
+    try { emitChatTurn('已升级到大肥鱼统合版，继续保留「' + modeName + '」模式~ 以后随时可以在「设置 → 连接与更新 → 聊天连接方式」里自由切换！'); } catch {}
+  },
+  onClosed: (res) => {
+    if (!res || !res.restarting) {
+      setTimeout(() => { try { whatsNew.maybeShowOnStartup(); } catch {} }, 600);
+    }
+  },
+  log,
+});
+
 app.whenReady().then(async () => {
   log('ready');
   installSystemProxyFetch();
@@ -6044,7 +6143,11 @@ app.whenReady().then(async () => {
   createTray();
   dshTray.start();
   log('window created');
-  setTimeout(() => { try { whatsNew.maybeShowOnStartup(); } catch (e) { log('whats-new startup err: ' + ((e && e.message) || e)); } }, 1800);
+  if (shouldShowMigrationWizard()) {
+    setTimeout(() => { try { migrationWizard.openWindow(); } catch (e) { log('migration-wizard startup err: ' + ((e && e.message) || e)); } }, 1200);
+  } else {
+    setTimeout(() => { try { whatsNew.maybeShowOnStartup(); } catch (e) { log('whats-new startup err: ' + ((e && e.message) || e)); } }, 1800);
+  }
   await primeAgent();
   updater.scheduleAutomaticCheck();
   if (activeChatMode === 'dsh') startDshAutoSetup();

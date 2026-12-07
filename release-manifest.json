@@ -4,10 +4,10 @@
   "platform": "windows-x64",
   "desktop": {
     "name": "FishPet-Unified",
-    "version": "1.0"
+    "version": "1.1"
   },
   "installer": {
-    "name": "FishPet-Unified-Setup-1.0.exe",
+    "name": "FishPet-Unified-Setup-1.1.exe",
     "scope": "current-user",
     "defaultInstallDir": "%LOCALAPPDATA%\\Programs\\FishPet-Unified",
     "desktopShortcut": true,
