@@ -48,6 +48,11 @@ function createWhatsNewController(options = {}) {
   const getVersion = typeof options.getVersion === 'function' ? options.getVersion : () => '';
   const getLastSeenVersion = typeof options.getLastSeenVersion === 'function' ? options.getLastSeenVersion : () => '';
   const setLastSeenVersion = typeof options.setLastSeenVersion === 'function' ? options.setLastSeenVersion : () => {};
+  const getNewAddons = typeof options.getNewAddons === 'function' ? options.getNewAddons : () => [];
+  const onInstallAddon = typeof options.installAddon === 'function' ? options.installAddon : async () => ({ ok: false, error: 'unsupported' });
+  const onDismissAddon = typeof options.dismissAddon === 'function' ? options.dismissAddon : () => ({ ok: true });
+  const onOpenAddon = typeof options.openAddon === 'function' ? options.openAddon : () => ({ ok: false });
+  const onRestartNow = typeof options.restartNow === 'function' ? options.restartNow : () => ({ ok: false });
   const log = typeof options.log === 'function' ? options.log : () => {};
   const BrowserWindow = options.BrowserWindow;
   const ipcMain = options.ipcMain;
@@ -63,6 +68,11 @@ function createWhatsNewController(options = {}) {
       || readTextSafe(path.join(rootDir, 'README.md'))
       || '暂无操作手册。';
     const pinned = extractTopChangelogSection(changelogMd);
+    let newAddons = [];
+    try {
+      const list = getNewAddons();
+      if (Array.isArray(list)) newAddons = list;
+    } catch {}
     return {
       editionTitle,
       version,
@@ -70,6 +80,7 @@ function createWhatsNewController(options = {}) {
       pinnedBody: pinned.body,
       changelogMd,
       manualMd,
+      newAddons,
     };
   }
 
@@ -90,6 +101,10 @@ function createWhatsNewController(options = {}) {
 
   if (ipcMain) {
     ipcMain.handle('pet:whats-new-data', () => loadPayload());
+    ipcMain.handle('pet:whats-new-install-addon', async (_e, id) => await onInstallAddon(String(id || '').trim()));
+    ipcMain.handle('pet:whats-new-dismiss-addon', (_e, id) => onDismissAddon(String(id || '').trim()));
+    ipcMain.handle('pet:whats-new-open-addon', (_e, id) => onOpenAddon(String(id || '').trim()));
+    ipcMain.handle('pet:whats-new-restart', () => onRestartNow());
     ipcMain.on('pet:whats-new-close', () => {
       markVersionSeen();
       if (whatsNewWin && !whatsNewWin.isDestroyed()) {

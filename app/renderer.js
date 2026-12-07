@@ -12552,7 +12552,7 @@ if (document.readyState === 'loading') {
   initChatModeSettings();
 }
 
-/* ── 二游更新日历与语音提醒 ── */
+/* ── 二游更新日历与新云端模块实装推送 ── */
 (() => {
   if (!window.pet || typeof window.pet.getGameCalendar !== 'function') return;
   const card = document.getElementById('tdGameCalCard');
@@ -12561,7 +12561,12 @@ if (document.readyState === 'loading') {
   const subEl = document.getElementById('tdGameCalSub');
 
   function renderGameCalPreview(snap) {
-    if (!snap || !nextEl) return;
+    if (!card || !nextEl) return;
+    if (!snap || snap.installed !== true) {
+      card.hidden = true;
+      return;
+    }
+    card.hidden = false;
     const today = (snap.window && snap.window.today) || '';
     const gMap = new Map(((snap.catalog) || []).map((g) => [g.id, g]));
     const upcoming = (snap.events || []).filter((e) => e.date >= today);
@@ -12601,5 +12606,98 @@ if (document.readyState === 'loading') {
         showSpeechBubble(payload.text);
       }
     });
+  }
+
+  // 更新后新云端模块实装推送卡片（聊天区内联交互 + 桌宠轻气泡，用户自主决定是否实装）
+  let announcedAddonIds = new Set();
+  function renderNewAddonsPrompt(payload) {
+    const addons = (payload && Array.isArray(payload.addons)) ? payload.addons : [];
+    const oldBox = document.getElementById('newCloudAddonsPromptBox');
+    if (oldBox) oldBox.remove();
+    if (!addons.length || !chatLogEl) return;
+
+    const box = document.createElement('div');
+    box.id = 'newCloudAddonsPromptBox';
+    box.style.cssText = 'margin:6px 0 8px;padding:10px 11px;border-radius:14px;background:linear-gradient(145deg,rgba(255,251,235,.95),rgba(239,246,255,.95));border:1px solid rgba(59,130,246,.28);box-shadow:0 4px 12px rgba(15,23,42,.06);font-size:12px;color:#1e293b';
+
+    const title = document.createElement('div');
+    title.style.cssText = 'font-weight:700;color:#1d4ed8;margin-bottom:6px';
+    title.textContent = '🎁 更新上线了新云端模块，是否实装？';
+    box.appendChild(title);
+
+    for (const a of addons) {
+      const row = document.createElement('div');
+      row.style.cssText = 'padding:6px 8px;border-radius:10px;background:rgba(255,255,255,.88);border:1px solid rgba(148,163,184,.24);margin-top:5px';
+      const head = document.createElement('div');
+      head.style.cssText = 'font-weight:700;font-size:12px;color:#0f172a';
+      head.textContent = `${a.name}（${a.sizeHint || '轻量云端模块'}）`;
+      const desc = document.createElement('div');
+      desc.style.cssText = 'font-size:11px;color:#475569;margin:2px 0 6px;line-height:1.4';
+      desc.textContent = a.desc || '';
+      const acts = document.createElement('div');
+      acts.style.cssText = 'display:flex;gap:6px';
+
+      const insBtn = document.createElement('button');
+      insBtn.type = 'button';
+      insBtn.textContent = '📥 立即实装';
+      insBtn.style.cssText = 'border:none;border-radius:8px;padding:4px 10px;background:#2563eb;color:#fff;font-size:11px;font-weight:700;cursor:pointer';
+      const skipBtn = document.createElement('button');
+      skipBtn.type = 'button';
+      skipBtn.textContent = '暂不安装';
+      skipBtn.style.cssText = 'border:1px solid rgba(148,163,184,.36);border-radius:8px;padding:4px 9px;background:#fff;color:#475569;font-size:11px;cursor:pointer';
+
+      insBtn.addEventListener('click', async () => {
+        if (insBtn.dataset.done === '1') {
+          if (a.id === 'game-calendar') window.pet.openGameCalendarWindow().catch(() => {});
+          return;
+        }
+        insBtn.disabled = true;
+        insBtn.textContent = '⏳ 下载校验中…';
+        try {
+          const res = await window.pet.addonsInstall(a.id);
+          if (res && res.ok) {
+            insBtn.disabled = false;
+            insBtn.dataset.done = '1';
+            insBtn.style.background = '#059669';
+            insBtn.textContent = a.hotActivate ? '✅ 已实装 · 打开 ↗' : '✅ 已实装（重启生效）';
+            skipBtn.style.display = 'none';
+            showSpeechBubble(`好耶！「${a.name}」已经帮你实装好啦～`);
+          } else {
+            insBtn.disabled = false;
+            insBtn.textContent = '重试实装';
+          }
+        } catch {
+          insBtn.disabled = false;
+          insBtn.textContent = '重试实装';
+        }
+      });
+
+      skipBtn.addEventListener('click', async () => {
+        try { await window.pet.dismissNewCloudAddon(a.id); } catch {}
+      });
+
+      acts.appendChild(insBtn);
+      acts.appendChild(skipBtn);
+      row.appendChild(head);
+      row.appendChild(desc);
+      row.appendChild(acts);
+      box.appendChild(row);
+    }
+
+    chatLogEl.appendChild(box);
+    chatLogEl.scrollTop = chatLogEl.scrollHeight;
+
+    if (payload && payload.announce) {
+      const fresh = addons.filter((a) => !announcedAddonIds.has(a.id));
+      if (fresh.length) {
+        for (const a of fresh) announcedAddonIds.add(a.id);
+        const names = fresh.map((a) => a.name).join('、');
+        showSpeechBubble(`本次更新上线了新云端模块「${names}」，点一下卡片就能决定要不要实装哦～`);
+      }
+    }
+  }
+
+  if (typeof window.pet.onNewAddonsAvailable === 'function') {
+    window.pet.onNewAddonsAvailable(renderNewAddonsPrompt);
   }
 })();

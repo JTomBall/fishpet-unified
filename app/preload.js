@@ -222,4 +222,11 @@ contextBridge.exposeInMainWorld('pet', {
     ipcRenderer.on('pet:game-cal-alert', fn);
     return () => { ipcRenderer.removeListener('pet:game-cal-alert', fn); };
   },
+  getNewCloudAddons: () => ipcRenderer.invoke('pet:addons-new-unseen'),
+  dismissNewCloudAddon: (id) => ipcRenderer.invoke('pet:addons-dismiss-new', id),
+  onNewAddonsAvailable: (cb) => {
+    const fn = (_e, payload) => { try { cb(payload); } catch {} };
+    ipcRenderer.on('pet:new-addons-available', fn);
+    return () => { ipcRenderer.removeListener('pet:new-addons-available', fn); };
+  },
 });

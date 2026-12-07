@@ -47,7 +47,6 @@ const { createAgentState, reduceAgentState } = require('./agent_state');
 const { createActivityMonitor } = require('./activity_monitor');
 const { createVoiceTts } = require('./voice_tts');
 const { createReminderCenter, parseReminderText, formatHm, formatReminderWhen, reminderQueryReply, matchReminderAckReply, buildRecentReminderContext } = require('./reminder_center');
-const { createGameCalendarService } = require('./game_calendar');
 const { createUpdater } = require('./updater');
 const weather = require('./weather');
 const vision = require('./vision');
@@ -2581,10 +2580,70 @@ ipcMain.handle('pet:chat-mode-set', async (_event, payload) => {
   return { ok: true, restarting: true };
 });
 
-// ---------- 云端可选功能模块管理 ----------
+// ---------- 云端可选功能模块管理（支持热启用与新模块上线推送） ----------
+const BASE_LEGACY_ADDON_IDS = ['dsh-bridge', 'mobile-notify', 'hw-sensor', 'cloud-sync'];
+function getSeenCloudAddons() {
+  if (Array.isArray(petPrefs && petPrefs.seenCloudAddons)) {
+    return petPrefs.seenCloudAddons.map((x) => String(x || '').trim()).filter(Boolean);
+  }
+  return BASE_LEGACY_ADDON_IDS.slice();
+}
+function markCloudAddonSeen(id) {
+  const key = String(id || '').trim();
+  if (!key) return getSeenCloudAddons();
+  const cur = new Set(getSeenCloudAddons());
+  cur.add(key);
+  petPrefs.seenCloudAddons = [...cur];
+  savePrefs();
+  return petPrefs.seenCloudAddons;
+}
+function getUnseenNewAddons() {
+  return moduleManager.listNewUninstalled(getSeenCloudAddons());
+}
+async function installCloudAddonWithHooks(id) {
+  const key = String(id || '').trim();
+  const res = await moduleManager.install(key);
+  if (res && res.ok) {
+    markCloudAddonSeen(key);
+    if (key === 'game-calendar') {
+      tryInitGameCalendar({ autoRefresh: true });
+      refreshTrayMenu();
+      res.needsRestart = false;
+      res.hotActivated = true;
+    }
+    notifyNewAddonsToRenderer();
+  }
+  return res;
+}
+async function uninstallCloudAddonWithHooks(id) {
+  const key = String(id || '').trim();
+  if (key === 'game-calendar') teardownGameCalendar();
+  const res = await moduleManager.uninstall(key);
+  if (res && res.ok && key === 'game-calendar') {
+    refreshTrayMenu();
+    res.needsRestart = false;
+  }
+  return res;
+}
+function notifyNewAddonsToRenderer(opts = {}) {
+  if (!win || win.isDestroyed()) return;
+  try {
+    win.webContents.send('pet:new-addons-available', {
+      addons: getUnseenNewAddons(),
+      announce: opts.announce === true,
+    });
+  } catch {}
+}
+
 ipcMain.handle('pet:addons-list', () => ({ ok: true, addons: moduleManager.list() }));
-ipcMain.handle('pet:addons-install', async (_event, id) => moduleManager.install(String(id || '').trim()));
-ipcMain.handle('pet:addons-uninstall', async (_event, id) => moduleManager.uninstall(String(id || '').trim()));
+ipcMain.handle('pet:addons-new-unseen', () => ({ ok: true, addons: getUnseenNewAddons() }));
+ipcMain.handle('pet:addons-dismiss-new', (_event, id) => {
+  markCloudAddonSeen(id);
+  notifyNewAddonsToRenderer({ announce: false });
+  return { ok: true, addons: getUnseenNewAddons() };
+});
+ipcMain.handle('pet:addons-install', async (_event, id) => installCloudAddonWithHooks(id));
+ipcMain.handle('pet:addons-uninstall', async (_event, id) => uninstallCloudAddonWithHooks(id));
 ipcMain.handle('pet:restart-now', () => {
   setTimeout(() => {
     try { restartPetApp('addon-change'); } catch { app.relaunch(); app.quit(); }
@@ -4673,10 +4732,10 @@ function refreshTrayMenu() {
       label: petHidden ? '显示大肥鱼' : '隐藏大肥鱼',
       click: () => togglePetVisibility(petHidden),
     },
-    {
+    ...(isGameCalendarInstalled() ? [{
       label: '🎮 二游更新日历',
       click: () => openGameCalendarWindow(),
-    },
+    }] : []),
     {
       label: '操作手册与更新列表',
       click: () => whatsNew.openWindow({ reason: 'tray' }),
@@ -4811,7 +4870,7 @@ function restartPetApp(reason = 'manual') {
     return false;
   }
 
-  try { if (typeof reminderCenter !== 'undefined' && reminderCenter) reminderCenter.stop(); gameCalendar.stop(); closeGameCalendarWindow(); } catch (e) {}
+  try { if (typeof reminderCenter !== 'undefined' && reminderCenter) reminderCenter.stop(); teardownGameCalendar(); } catch (e) {}
   try { if (typeof megaBackup !== 'undefined' && megaBackup) megaBackup.dispose(); } catch (e) {}
   try { if (typeof mobileNotifier !== 'undefined' && mobileNotifier) mobileNotifier.dispose(); } catch (e) {}
   try { destroyTray(); } catch (e) {}
@@ -6238,35 +6297,72 @@ function pushMobileNotification(payload) {
   } catch {}
 }
 let gameCalendarWin = null;
-const gameCalendar = createGameCalendarService({
-  userDataDir: USER_ACCOUNTS_DIR,
-  log: (line) => log('game-cal ' + line),
-  polishVoiceText: async (rawText) => {
-    const res = await aiService.complete({
-      systemPrompt: '你是桌面宠物「大肥鱼」（活泼、有一点傲娇又贴心照顾主人的小蓝鱼女仆）。请把用户给你的二游日程事实清单，改写成一段适合直接通过外部语音 API 朗读的大肥鱼口语播报：1) 保留全部准确天数、游戏名、区服和事件，绝不漏掉也不编造；2) 语气自然俏皮，像在跟主人面对面提醒；3) 纯中文口语标点，不要 Markdown、星号、括号注释或颜文字，不要让数字粘连（例如用「1999的4.2版本」）；4) 简洁顺口，控制在 220 字以内，只输出最终要念出来的台词。',
-      prompt: rawText,
-      timeoutMs: 12000,
-      maxTokens: 320,
-      temperature: 0.65,
+let gameCalendar = null;
+
+function isGameCalendarInstalled() {
+  return fs.existsSync(path.join(__dirname, 'game_calendar.js'))
+    && fs.existsSync(path.join(__dirname, 'game-calendar-window.html'));
+}
+
+function broadcastGameCalendarSnapshot(snap) {
+  const payload = snap ? { installed: true, ...snap } : { installed: false, events: [], catalog: [], config: null, window: null };
+  if (win && !win.isDestroyed()) {
+    try { win.webContents.send('pet:game-cal-update', payload); } catch {}
+  }
+  if (gameCalendarWin && !gameCalendarWin.isDestroyed()) {
+    try { gameCalendarWin.webContents.send('pet:game-cal-update', payload); } catch {}
+  }
+}
+
+function tryInitGameCalendar({ autoRefresh = false } = {}) {
+  if (gameCalendar) return gameCalendar;
+  if (!isGameCalendarInstalled()) return null;
+  try {
+    const modPath = path.join(__dirname, 'game_calendar.js');
+    try { delete require.cache[require.resolve(modPath)]; } catch {}
+    const { createGameCalendarService } = require(modPath);
+    gameCalendar = createGameCalendarService({
+      userDataDir: USER_ACCOUNTS_DIR,
+      log: (line) => log('game-cal ' + line),
+      polishVoiceText: async (rawText) => {
+        const res = await aiService.complete({
+          systemPrompt: '你是桌面宠物「大肥鱼」（活泼、有一点傲娇又贴心照顾主人的小蓝鱼女仆）。请把用户给你的二游日程事实清单，改写成一段适合直接通过外部语音 API 朗读的大肥鱼口语播报：1) 保留全部准确天数、游戏名、区服和事件，绝不漏掉也不编造；2) 语气自然俏皮，像在跟主人面对面提醒；3) 纯中文口语标点，不要 Markdown、星号、括号注释或颜文字，不要让数字粘连（例如用「1999的4.2版本」）；4) 简洁顺口，控制在 220 字以内，只输出最终要念出来的台词。',
+          prompt: rawText,
+          timeoutMs: 12000,
+          maxTokens: 320,
+          temperature: 0.65,
+        });
+        return (res && res.ok && res.text) ? res.text : '';
+      },
+      onUpdate: (snap) => broadcastGameCalendarSnapshot(snap),
+      onVoiceAlert: (payload) => {
+        if (!payload || !payload.text) return;
+        log('game-cal voice-alert speak=' + !!payload.speak + ' auto=' + !!payload.auto);
+        if (win && !win.isDestroyed()) {
+          try { win.webContents.send('pet:game-cal-alert', payload); } catch {}
+        }
+      },
     });
-    return (res && res.ok && res.text) ? res.text : '';
-  },
-  onUpdate: (snap) => {
-    if (win && !win.isDestroyed()) {
-      try { win.webContents.send('pet:game-cal-update', snap); } catch {}
-    }
-    if (gameCalendarWin && !gameCalendarWin.isDestroyed()) {
-      try { gameCalendarWin.webContents.send('pet:game-cal-update', snap); } catch {}
-    }
-  },
-  onVoiceAlert: (payload) => {
-    if (!payload || !payload.text) return;
-    log('game-cal voice-alert speak=' + !!payload.speak + ' auto=' + !!payload.auto);
-    if (win && !win.isDestroyed()) {
-      try { win.webContents.send('pet:game-cal-alert', payload); } catch {}
-    }
-  },
-});
+    gameCalendar.start();
+    broadcastGameCalendarSnapshot(gameCalendar.getSnapshot());
+    if (autoRefresh) gameCalendar.refresh(false).catch(() => {});
+    return gameCalendar;
+  } catch (err) {
+    log('game-cal load failed: ' + ((err && err.message) || err));
+    gameCalendar = null;
+    return null;
+  }
+}
+
+function teardownGameCalendar() {
+  closeGameCalendarWindow();
+  if (gameCalendar) {
+    try { gameCalendar.stop(); } catch {}
+    gameCalendar = null;
+  }
+  try { delete require.cache[require.resolve(path.join(__dirname, 'game_calendar.js'))]; } catch {}
+  broadcastGameCalendarSnapshot(null);
+}
 
 function calcGameCalendarBounds(w = 470, h = 690) {
   let targetDisplay = screen.getPrimaryDisplay();
@@ -6299,6 +6395,7 @@ function calcGameCalendarBounds(w = 470, h = 690) {
 }
 
 function openGameCalendarWindow() {
+  if (!tryInitGameCalendar()) return { ok: false, reason: 'addon-not-installed' };
   const target = calcGameCalendarBounds(470, 690);
   if (gameCalendarWin && !gameCalendarWin.isDestroyed()) {
     if (gameCalendarWin.isMinimized()) gameCalendarWin.restore();
@@ -6351,10 +6448,22 @@ function closeGameCalendarWindow() {
 
 ipcMain.handle('pet:game-cal-open', () => openGameCalendarWindow());
 ipcMain.on('pet:game-cal-close', () => closeGameCalendarWindow());
-ipcMain.handle('pet:game-cal-get', () => gameCalendar.getSnapshot());
-ipcMain.handle('pet:game-cal-refresh', async () => await gameCalendar.refresh(true));
-ipcMain.handle('pet:game-cal-config', async (_e, patch) => await gameCalendar.updateConfig(patch || {}));
-ipcMain.handle('pet:game-cal-speak', async () => await gameCalendar.speakSummaryNow());
+ipcMain.handle('pet:game-cal-get', () => {
+  const svc = tryInitGameCalendar();
+  return svc ? { installed: true, ...svc.getSnapshot() } : { installed: false, events: [], catalog: [], config: null, window: null };
+});
+ipcMain.handle('pet:game-cal-refresh', async () => {
+  const svc = tryInitGameCalendar();
+  return svc ? { installed: true, ...(await svc.refresh(true)) } : { installed: false };
+});
+ipcMain.handle('pet:game-cal-config', async (_e, patch) => {
+  const svc = tryInitGameCalendar();
+  return svc ? { installed: true, ...(await svc.updateConfig(patch || {})) } : { installed: false };
+});
+ipcMain.handle('pet:game-cal-speak', async () => {
+  const svc = tryInitGameCalendar();
+  return svc ? await svc.speakSummaryNow() : { ok: false, reason: 'addon-not-installed' };
+});
 ipcMain.handle('pet:game-cal-remind-add', (_e, payload) => {
   try {
     const p = payload && typeof payload === 'object' ? payload : {};
@@ -6538,6 +6647,23 @@ const whatsNew = createWhatsNewController({
   setLastSeenVersion: (ver) => {
     petPrefs.lastSeenVersion = String(ver || '').trim();
     savePrefs();
+  },
+  getNewAddons: () => getUnseenNewAddons(),
+  installAddon: (id) => installCloudAddonWithHooks(id),
+  dismissAddon: (id) => {
+    markCloudAddonSeen(id);
+    notifyNewAddonsToRenderer({ announce: false });
+    return { ok: true };
+  },
+  openAddon: (id) => {
+    if (id === 'game-calendar') return openGameCalendarWindow();
+    return { ok: false };
+  },
+  restartNow: () => {
+    setTimeout(() => {
+      try { restartPetApp('addon-change'); } catch { app.relaunch(); app.quit(); }
+    }, 300);
+    return { ok: true };
   },
   BrowserWindow,
   ipcMain,
@@ -6743,8 +6869,15 @@ app.whenReady().then(async () => {
   startDailyBriefWatch();
   startDismissWatch();
   reminderCenter.start();
-  gameCalendar.start();
+  tryInitGameCalendar();
   mobileNotifier.syncPolling();
+  setTimeout(() => {
+    try {
+      if (getUnseenNewAddons().length > 0) {
+        notifyNewAddonsToRenderer({ announce: true });
+      }
+    } catch {}
+  }, 3500);
   if (getTelegramChatTarget() === 'work') armWorkStrictLock();
   else armChatStrictLock();
   mobileNotifier.setCommands().catch(() => {});

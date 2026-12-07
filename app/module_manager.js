@@ -74,6 +74,7 @@ const ADDON_CATALOG = [
     desc: 'MEGA 端到端加密云同步、本地保险箱与 Apple CalDAV / ICS 订阅日历',
     sizeHint: '约 0.4 MB',
     assetName: 'addon-cloud-sync.zip',
+    addedInVersion: '1.0',
     checkFiles: ['app/mega_backup.js', 'app/apple_caldav.js'],
     ownedPaths: [
       'app/mega_backup.js',
@@ -82,6 +83,17 @@ const ADDON_CATALOG = [
       'app/calendar-ics.js',
       'app/vendor/megajs-pkg',
     ],
+  },
+  {
+    id: 'game-calendar',
+    name: '🎮 二游更新日历',
+    desc: '米家5游/鸣潮/异环/方舟/终末地/少前2/1999/蓝色旅谣/蔚蓝档案等14款二游倒计时、6个月折叠日历、单游戏独立周期副本与大肥鱼口癖外部声源播报',
+    sizeHint: '约 0.03 MB',
+    assetName: 'addon-game-calendar.zip',
+    addedInVersion: '1.11',
+    hotActivate: true,
+    checkFiles: ['app/game_calendar.js', 'app/game-calendar-window.html'],
+    ownedPaths: ['app/game_calendar.js', 'app/game-calendar-window.html'],
   },
 ];
 
@@ -212,9 +224,16 @@ function createModuleManager({ rootDir, log = () => {}, fetchImpl = globalThis.f
       desc: addon.desc,
       sizeHint: addon.sizeHint,
       assetName: addon.assetName,
+      addedInVersion: addon.addedInVersion || '1.0',
+      hotActivate: addon.hotActivate === true,
       installed: isInstalled(addon),
       busy: busy.has(addon.id),
     }));
+  }
+
+  function listNewUninstalled(seenIds = []) {
+    const seen = new Set(Array.isArray(seenIds) ? seenIds.map((x) => String(x || '').trim()) : []);
+    return list().filter((item) => !item.installed && !seen.has(item.id));
   }
 
   async function install(id) {
@@ -336,7 +355,7 @@ function createModuleManager({ rootDir, log = () => {}, fetchImpl = globalThis.f
     }
   }
 
-  return { list, install, uninstall, catalog: ADDON_CATALOG };
+  return { list, listNewUninstalled, install, uninstall, catalog: ADDON_CATALOG };
 }
 
 module.exports = { createModuleManager, ADDON_CATALOG };
