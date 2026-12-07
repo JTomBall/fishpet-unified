@@ -24,11 +24,22 @@ const DEFAULT_VISION_MODEL = 'glm-4v-flash';
 const MAX_HISTORY_MESSAGES = 40;
 const MAX_TEXT_CHARS = 8000;
 
+function isBigModelEndpoint(endpoint) {
+  const raw = String(endpoint || '').trim();
+  return !raw || /open\.bigmodel\.cn/i.test(raw);
+}
+
+function sessionDisplayTitle(cfg) {
+  const modelName = String((cfg && cfg.model) || DEFAULT_GLM_MODEL).trim() || DEFAULT_GLM_MODEL;
+  return (isBigModelEndpoint(cfg && cfg.endpoint) ? '本地 GLM · ' : '自定义 API · ') + modelName;
+}
+
 function resolveModelChain(cfg) {
   const primary = String((cfg && cfg.model) || DEFAULT_GLM_MODEL).trim() || DEFAULT_GLM_MODEL;
   const custom = Array.isArray(cfg && cfg.fallbackModels) ? cfg.fallbackModels : [];
+  const fallbacks = isBigModelEndpoint(cfg && cfg.endpoint) ? DEFAULT_FALLBACK_MODELS : [];
   const out = [];
-  for (const m of [primary, ...custom, ...DEFAULT_FALLBACK_MODELS]) {
+  for (const m of [primary, ...custom, ...fallbacks]) {
     const name = String(m || '').trim();
     if (name && !out.includes(name)) out.push(name);
   }
@@ -278,7 +289,7 @@ class AgentTransport {
         phase: configured ? (self.busy ? 'streaming' : 'idle') : 'offline',
         turn: self.glmTurn || null,
         approval: null,
-        binding: { sessionId: 'glm-local', title: '本地 GLM · ' + String(self.glm.model || DEFAULT_GLM_MODEL) },
+        binding: { sessionId: 'glm-local', title: sessionDisplayTitle(self.glm) },
         recent,
         emotion: null,
       });
@@ -302,11 +313,11 @@ class AgentTransport {
       glm: true,
       glmInfo: this.glmInfo(),
       bridge: null,
-      binding: { sessionId: 'glm-local', title: '本地 GLM · ' + modelName },
+      binding: { sessionId: 'glm-local', title: sessionDisplayTitle(this.glm) },
       bindings: {
         chat: {
           sessionId: 'glm-local',
-          title: '本地 GLM · ' + modelName,
+          title: sessionDisplayTitle(this.glm),
           locked: true,
           running: this.busy,
           blank: this.glmHistory.length === 0,
@@ -566,7 +577,7 @@ class AgentTransport {
       requestId,
       sessionId: 'glm-local',
       channel: 'chat',
-      binding: { sessionId: 'glm-local', title: '本地 GLM · ' + String(this.glm.model || DEFAULT_GLM_MODEL) },
+      binding: { sessionId: 'glm-local', title: sessionDisplayTitle(this.glm) },
       bindings: null,
     };
   }

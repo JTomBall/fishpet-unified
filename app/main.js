@@ -47,6 +47,7 @@ const { createAgentState, reduceAgentState } = require('./agent_state');
 const { createActivityMonitor } = require('./activity_monitor');
 const { createVoiceTts } = require('./voice_tts');
 const { createReminderCenter, parseReminderText, formatHm, formatReminderWhen, reminderQueryReply, matchReminderAckReply, buildRecentReminderContext } = require('./reminder_center');
+const { createGameCalendarService } = require('./game_calendar');
 const { createUpdater } = require('./updater');
 const weather = require('./weather');
 const vision = require('./vision');
@@ -529,8 +530,9 @@ function loadAgentTransport() {
       });
     }
     if (activeChatMode === 'api') {
-      return new PubAgentTransport({
-        glm: config.glm || null,
+      return new GlmAgentTransport({
+        glm: config.glm || {},
+        dataDir: app.getPath('userData'),
         log: (line) => log('agent ' + line),
       });
     }
@@ -611,9 +613,17 @@ function appInfoSnapshot() {
     version: app.getVersion(),
     installPath: ROOT,
     installed: path.basename(path.dirname(process.execPath)) === 'runtime',
-    // 非 DSH 模式（GLM 内置 / 自定义 API）不展示 DSH 工作看板
+    // 非 DSH 模式（GLM 内置 / 自定义 API）不展示 DSH 工作看板与桥接入口，设计语言与 GLM 版保持一致
     localEdition: activeChatMode !== 'dsh',
     chatMode: activeChatMode,
+    chatModel: (() => {
+      try {
+        const cfg = readJsonFile(AGENT_CONFIG_FILE) || {};
+        return String((cfg.glm && cfg.glm.model) || '').trim();
+      } catch {
+        return '';
+      }
+    })(),
     dshInstalled: dsh.installed,
     dshProfileFound: dsh.profileFound,
     dshPluginInstalled: dsh.pluginInstalled,
@@ -1219,6 +1229,11 @@ function applyWindowLayer(layer) {
     emotionWin.setFocusable(true);
     if (next === 'bottom') emotionWin.setAlwaysOnTop(false);
     else emotionWin.setAlwaysOnTop(true, 'screen-saver');
+  }
+  if (gameCalendarWin && !gameCalendarWin.isDestroyed()) {
+    gameCalendarWin.setFocusable(true);
+    if (next === 'bottom') gameCalendarWin.setAlwaysOnTop(false);
+    else gameCalendarWin.setAlwaysOnTop(true, 'screen-saver', 1);
   }
   if (!petHidden) enforceSkipTaskbar(win);
   log('window-layer ' + next);
@@ -4659,29 +4674,35 @@ function refreshTrayMenu() {
       click: () => togglePetVisibility(petHidden),
     },
     {
+      label: '🎮 二游更新日历',
+      click: () => openGameCalendarWindow(),
+    },
+    {
       label: '操作手册与更新列表',
       click: () => whatsNew.openWindow({ reason: 'tray' }),
     },
-    { type: 'separator' },
-    {
-      label: (() => {
-        const dst = dshTray.getState();
-        if (dst.hidden) return '显示 DSH 窗口';
-        if (!dst.running) return '静默启动 DSH 到托盘';
-        return '收纳 DSH 到托盘';
-      })(),
-      click: () => dshTray.toggle(),
-    },
-    {
-      label: 'DSH 最小化自动收进托盘',
-      type: 'checkbox',
-      checked: petPrefs.dshAutoHideOnMinimize !== false,
-      click: (item) => {
-        petPrefs.dshAutoHideOnMinimize = Boolean(item && item.checked);
-        savePrefs();
-        dshTray.setAutoHide(petPrefs.dshAutoHideOnMinimize);
+    ...(activeChatMode === 'dsh' ? [
+      { type: 'separator' },
+      {
+        label: (() => {
+          const dst = dshTray.getState();
+          if (dst.hidden) return '显示 DSH 窗口';
+          if (!dst.running) return '静默启动 DSH 到托盘';
+          return '收纳 DSH 到托盘';
+        })(),
+        click: () => dshTray.toggle(),
       },
-    },
+      {
+        label: 'DSH 最小化自动收进托盘',
+        type: 'checkbox',
+        checked: petPrefs.dshAutoHideOnMinimize !== false,
+        click: (item) => {
+          petPrefs.dshAutoHideOnMinimize = Boolean(item && item.checked);
+          savePrefs();
+          dshTray.setAutoHide(petPrefs.dshAutoHideOnMinimize);
+        },
+      },
+    ] : []),
     { type: 'separator' },
     {
       label: '体型',
@@ -4790,7 +4811,7 @@ function restartPetApp(reason = 'manual') {
     return false;
   }
 
-  try { if (typeof reminderCenter !== 'undefined' && reminderCenter) reminderCenter.stop(); } catch (e) {}
+  try { if (typeof reminderCenter !== 'undefined' && reminderCenter) reminderCenter.stop(); gameCalendar.stop(); closeGameCalendarWindow(); } catch (e) {}
   try { if (typeof megaBackup !== 'undefined' && megaBackup) megaBackup.dispose(); } catch (e) {}
   try { if (typeof mobileNotifier !== 'undefined' && mobileNotifier) mobileNotifier.dispose(); } catch (e) {}
   try { destroyTray(); } catch (e) {}
@@ -6216,6 +6237,149 @@ function pushMobileNotification(payload) {
     });
   } catch {}
 }
+let gameCalendarWin = null;
+const gameCalendar = createGameCalendarService({
+  userDataDir: USER_ACCOUNTS_DIR,
+  log: (line) => log('game-cal ' + line),
+  polishVoiceText: async (rawText) => {
+    const res = await aiService.complete({
+      systemPrompt: '你是桌面宠物「大肥鱼」（活泼、有一点傲娇又贴心照顾主人的小蓝鱼女仆）。请把用户给你的二游日程事实清单，改写成一段适合直接通过外部语音 API 朗读的大肥鱼口语播报：1) 保留全部准确天数、游戏名、区服和事件，绝不漏掉也不编造；2) 语气自然俏皮，像在跟主人面对面提醒；3) 纯中文口语标点，不要 Markdown、星号、括号注释或颜文字，不要让数字粘连（例如用「1999的4.2版本」）；4) 简洁顺口，控制在 220 字以内，只输出最终要念出来的台词。',
+      prompt: rawText,
+      timeoutMs: 12000,
+      maxTokens: 320,
+      temperature: 0.65,
+    });
+    return (res && res.ok && res.text) ? res.text : '';
+  },
+  onUpdate: (snap) => {
+    if (win && !win.isDestroyed()) {
+      try { win.webContents.send('pet:game-cal-update', snap); } catch {}
+    }
+    if (gameCalendarWin && !gameCalendarWin.isDestroyed()) {
+      try { gameCalendarWin.webContents.send('pet:game-cal-update', snap); } catch {}
+    }
+  },
+  onVoiceAlert: (payload) => {
+    if (!payload || !payload.text) return;
+    log('game-cal voice-alert speak=' + !!payload.speak + ' auto=' + !!payload.auto);
+    if (win && !win.isDestroyed()) {
+      try { win.webContents.send('pet:game-cal-alert', payload); } catch {}
+    }
+  },
+});
+
+function calcGameCalendarBounds(w = 470, h = 690) {
+  let targetDisplay = screen.getPrimaryDisplay();
+  let petBounds = null;
+  if (win && !win.isDestroyed()) {
+    try {
+      petBounds = win.getBounds();
+      targetDisplay = screen.getDisplayMatching(petBounds);
+    } catch {}
+  }
+  const area = targetDisplay.workArea;
+  const clampedW = Math.min(w, Math.max(400, area.width - 24));
+  const clampedH = Math.min(h, Math.max(520, area.height - 24));
+  let x = Math.round(area.x + (area.width - clampedW) / 2);
+  let y = Math.round(area.y + (area.height - clampedH) / 2);
+  if (petBounds) {
+    const petCenterX = petBounds.x + petBounds.width / 2;
+    const screenCenterX = area.x + area.width / 2;
+    if (petCenterX >= screenCenterX) {
+      x = Math.round(Math.max(area.x + 16, petBounds.x - clampedW - 14));
+    } else {
+      x = Math.round(Math.min(area.x + area.width - clampedW - 16, petBounds.x + petBounds.width + 14));
+    }
+    if (x < area.x + 12 || x + clampedW > area.x + area.width - 12) {
+      x = Math.round(area.x + (area.width - clampedW) / 2);
+    }
+    y = Math.round(Math.max(area.y + 16, Math.min(area.y + area.height - clampedH - 16, petBounds.y + (petBounds.height - clampedH) / 2)));
+  }
+  return { x, y, width: clampedW, height: clampedH, displayId: targetDisplay.id };
+}
+
+function openGameCalendarWindow() {
+  const target = calcGameCalendarBounds(470, 690);
+  if (gameCalendarWin && !gameCalendarWin.isDestroyed()) {
+    if (gameCalendarWin.isMinimized()) gameCalendarWin.restore();
+    try {
+      const curDisp = screen.getDisplayMatching(gameCalendarWin.getBounds());
+      if (curDisp && curDisp.id !== target.displayId) {
+        gameCalendarWin.setPosition(target.x, target.y);
+      }
+    } catch {}
+    gameCalendarWin.show();
+    applyWindowLayer(petPrefs.windowLayer);
+    try { gameCalendarWin.moveTop(); } catch {}
+    gameCalendarWin.focus();
+    return { ok: true, reused: true };
+  }
+  gameCalendarWin = new BrowserWindow({
+    x: target.x, y: target.y, width: target.width, height: target.height,
+    minWidth: 400, minHeight: 520,
+    parent: (win && !win.isDestroyed() && win.isVisible()) ? win : undefined,
+    frame: false,
+    transparent: true,
+    resizable: true,
+    hasShadow: false,
+    alwaysOnTop: false,
+    skipTaskbar: false,
+    title: '二游更新日历 · 大肥鱼',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+  gameCalendarWin.on('closed', () => { gameCalendarWin = null; });
+  gameCalendarWin.once('ready-to-show', () => {
+    if (!gameCalendarWin || gameCalendarWin.isDestroyed()) return;
+    applyWindowLayer(petPrefs.windowLayer);
+    try { gameCalendarWin.moveTop(); } catch {}
+  });
+  gameCalendarWin.loadURL(`http://127.0.0.1:${PORT}/app/game-calendar-window.html`);
+  applyWindowLayer(petPrefs.windowLayer);
+  return { ok: true, reused: false };
+}
+
+function closeGameCalendarWindow() {
+  if (gameCalendarWin && !gameCalendarWin.isDestroyed()) {
+    try { gameCalendarWin.close(); } catch {}
+  }
+  gameCalendarWin = null;
+}
+
+ipcMain.handle('pet:game-cal-open', () => openGameCalendarWindow());
+ipcMain.on('pet:game-cal-close', () => closeGameCalendarWindow());
+ipcMain.handle('pet:game-cal-get', () => gameCalendar.getSnapshot());
+ipcMain.handle('pet:game-cal-refresh', async () => await gameCalendar.refresh(true));
+ipcMain.handle('pet:game-cal-config', async (_e, patch) => await gameCalendar.updateConfig(patch || {}));
+ipcMain.handle('pet:game-cal-speak', async () => await gameCalendar.speakSummaryNow());
+ipcMain.handle('pet:game-cal-remind-add', (_e, payload) => {
+  try {
+    const p = payload && typeof payload === 'object' ? payload : {};
+    const dateStr = String(p.date || '').trim();
+    const m = dateStr.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (!m) return { ok: false, reason: '无效日期' };
+    let target = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 9, 0, 0, 0);
+    const now = Date.now();
+    if (target.getTime() <= now) target = new Date(now + 5 * 60 * 1000);
+    const label = `${String(p.gameName || '二游')} · ${String(p.title || '更新提醒')}`;
+    reminderCenter.add({
+      at: target.getTime(),
+      label,
+      repeat: 'none',
+      urgent: false,
+      source: 'game-calendar',
+    });
+    const hh = String(target.getHours()).padStart(2, '0');
+    const mm = String(target.getMinutes()).padStart(2, '0');
+    return { ok: true, timeText: `${hh}:${mm}` };
+  } catch (err) {
+    return { ok: false, reason: (err && err.message) || '添加提醒失败' };
+  }
+});
+
 ipcMain.handle('pet:notify-get', () => mobileNotifier.publicState());
 ipcMain.handle('pet:notify-save', (_event, patch) => mobileNotifier.updateConfig(patch || {}));
 ipcMain.handle('pet:notify-test', () => mobileNotifier.sendTest());
@@ -6547,7 +6711,7 @@ app.whenReady().then(async () => {
   log('creating window');
   createWindow();
   createTray();
-  dshTray.start();
+  if (activeChatMode === 'dsh') dshTray.start();
   log('window created');
   if (shouldShowMigrationWizard()) {
     setTimeout(() => { try { migrationWizard.openWindow(); } catch (e) { log('migration-wizard startup err: ' + ((e && e.message) || e)); } }, 1200);
@@ -6579,6 +6743,7 @@ app.whenReady().then(async () => {
   startDailyBriefWatch();
   startDismissWatch();
   reminderCenter.start();
+  gameCalendar.start();
   mobileNotifier.syncPolling();
   if (getTelegramChatTarget() === 'work') armWorkStrictLock();
   else armChatStrictLock();

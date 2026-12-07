@@ -838,6 +838,18 @@
   }
   .mkt-scheme-btn.active{border-color:#2563eb;background:#eff6ff;color:#1d4ed8}
 
+  /* 统合版：仅 DSH 桥接模式展示看板与 DSH 桥接控件；GLM 内置 / 自定义 API 与 GLM 版保持一致的清爽布局 */
+  body:not([data-chat-mode="dsh"]) .dsh-only,
+  body:not([data-chat-mode="dsh"]) #viewBoard,
+  body:not([data-chat-mode="dsh"]) #boardView,
+  body:not([data-chat-mode="dsh"]) #chatSessionPick,
+  body:not([data-chat-mode="dsh"]) #fBridge{
+    display:none!important;
+  }
+  body:not([data-chat-mode="dsh"]) #foot::before{
+    content:"FISHPET";
+  }
+
 </style>
 <style>
   /* Abyssal Broadcast：深海主播台视觉层。保留上方旧规则作为回退，
@@ -4814,7 +4826,7 @@
       </div>
       <div class="chat-hero-copy">
         <b>聊两句</b>
-        <span id="chatPresence">桌面吉祥物模式 · 不需要 DSH</span>
+        <span id="chatPresence">聊天服务准备中…</span>
       </div>
       <div class="chat-hero-actions">
         <button id="chatNewSession" class="chat-new-session" type="button"
@@ -5063,6 +5075,16 @@
         <em id="tdReminderSub"></em>
         <div id="tdReminderList" class="rem-list" hidden></div>
       </div>
+      <div class="today-card wide" id="tdGameCalCard" style="cursor:pointer">
+        <div class="mkt-head">
+          <span>🎮 二游更新日历</span>
+          <span class="mkt-head-acts">
+            <button id="tdGameCalOpenBtn" class="mkt-mini-btn" type="button" title="打开独立二游更新日历窗口">打开日历 ↗</button>
+          </span>
+        </div>
+        <b id="tdGameCalNext" style="font-size:12px">同步二游日程中…</b>
+        <em id="tdGameCalSub">点击查看倒计时与日历</em>
+      </div>
       <div class="today-card wide" id="tdMarketCard" data-mkt-scheme="cn-jp">
         <div class="mkt-head">
           <span>行情关注</span>
@@ -5204,7 +5226,7 @@
           <b id="settingsAppTitle">连接与更新</b>
           <span id="appVersionText">版本读取中</span>
         </div>
-        <div class="settings-row" title="安装 DSH 并启用插件后会自动发现本机桥，不需要填写端口或 Token">
+        <div class="settings-row dsh-only" title="安装 DSH 并启用插件后会自动发现本机桥，不需要填写端口或 Token">
           <div class="settings-copy">
             <b>自动连接 DSH</b>
             <span id="dshAutoSummary">正在检查本机 DSH…</span>
@@ -5261,7 +5283,7 @@
             <span id="cloudAddonsNote" style="font-size:11px;color:var(--ink-2)"></span>
           </div>
         </div>
-        <div class="settings-row" title="点 DSH 右上角「最小化（—）」即可无感收进大肥鱼托盘，不占任务栏且不改 DSH 本体文件">
+        <div class="settings-row dsh-only" title="点 DSH 右上角「最小化（—）」即可无感收进大肥鱼托盘，不占任务栏且不改 DSH 本体文件">
           <div class="settings-copy">
             <b>DSH 最小化收进托盘</b>
             <span id="dshTraySummary">点 DSH「最小化」自动离任务栏 · 退出桌宠自动还原</span>
@@ -5271,7 +5293,7 @@
             <button id="dshTrayAutoSwitch" class="switch" type="button" role="switch" aria-checked="true" aria-label="DSH 最小化自动收进托盘"></button>
           </div>
         </div>
-        <div class="runtime-note">
+        <div class="runtime-note dsh-only">
           没有 DSH 也能正常待机、看鼠标、换表情和说话；她不会反复弹连接错误。
         </div>
         <div class="settings-row" title="只从项目 GitHub 正式发布页检查更新，下载安装包后会先校验 SHA-256">
@@ -5726,8 +5748,8 @@
   <button id="fBridge" type="button" title="检查 DSH 连接" hidden aria-hidden="true" tabindex="-1">检查连接</button>
 </div>
 
-<div id="dock" title="打开大肥鱼的 DSH 主播台" role="button" tabindex="0"
-  aria-label="打开大肥鱼的 DSH 主播台" aria-expanded="false">
+<div id="dock" title="打开大肥鱼聊天台" role="button" tabindex="0"
+  aria-label="打开大肥鱼聊天台" aria-expanded="false">
   <img src="cute-chat-star.png" alt="">
 </div>
 

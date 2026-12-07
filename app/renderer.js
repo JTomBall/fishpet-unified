@@ -581,9 +581,35 @@ function applyUpdateStatus(next) {
   return updateStatus;
 }
 
-// 本地版：DSH 工作看板没有数据源（不连桥），直接拆除入口；原版保持原样。
+// 统合版布局分流：仅 DSH 桥接模式保留工作看板与桥接控件；GLM 内置 / 自定义 API 与 GLM 版保持一致的清爽布局。
+function isDshBridgeMode() {
+  if (!appInfo) return false;
+  if (appInfo.chatMode) return appInfo.chatMode === 'dsh';
+  return appInfo.localEdition !== true;
+}
+
 function applyEditionLayout() {
-  if (!appInfo || appInfo.localEdition !== true) return;
+  const mode = (appInfo && appInfo.chatMode)
+    ? String(appInfo.chatMode)
+    : (appInfo && appInfo.localEdition ? 'glm' : 'dsh');
+  const isDsh = mode === 'dsh';
+  if (document.body) document.body.dataset.chatMode = mode;
+
+  const dockEl = document.getElementById('dock');
+  if (dockEl) {
+    const dockLabel = isDsh ? '打开大肥鱼的 DSH 主播台' : '打开大肥鱼聊天台';
+    dockEl.title = dockLabel;
+    dockEl.setAttribute('aria-label', dockLabel);
+  }
+
+  if (chatNewSessionEl) {
+    const newLabel = isDsh ? '开始新聊天' : '清空记忆，开始新聊天';
+    chatNewSessionEl.title = newLabel;
+    chatNewSessionEl.setAttribute('aria-label', newLabel);
+  }
+
+  if (isDsh) return;
+
   const boardTab = document.getElementById('viewBoard');
   const boardPane = document.querySelector('.panel-view[data-view="board"]');
   if (boardTab) {
@@ -592,11 +618,16 @@ function applyEditionLayout() {
     boardTab.remove();
   }
   if (boardPane) boardPane.remove();
+  if (chatSessionPickEl) {
+    chatSessionPickEl.hidden = true;
+    chatSessionPickEl.setAttribute('aria-hidden', 'true');
+  }
   const viewIndex = APP_VIEWS.indexOf('board');
   if (viewIndex >= 0) APP_VIEWS.splice(viewIndex, 1);
   if (activeAppView === 'board') {
     setAppView('chat', { focus: false, loadSessions: false });
   }
+  renderChatUi();
 }
 
 async function restoreAppRuntimeInfo() {
@@ -7066,6 +7097,9 @@ function chatCanStartNewSession() {
 }
 
 function offlineModeText() {
+  const mode = appInfo && appInfo.chatMode;
+  if (mode === 'api') return '自定义 API 待配置 · 点右上角设置填写';
+  if (mode === 'glm') return '本地 GLM 正在准备…';
   if (!appInfo.dshInstalled) return '桌面吉祥物模式 · 不需要 DSH';
   if (!appInfo.dshProfileFound) return '打开 DSH 后自动连接';
   if (!appInfo.dshPluginInstalled || appInfo.dshNeedsSetup) return '正在准备 DSH 连接';
@@ -7073,6 +7107,9 @@ function offlineModeText() {
 }
 
 function offlineModePlaceholder() {
+  const mode = appInfo && appInfo.chatMode;
+  if (mode === 'api') return '请在右上角设置填写 API 地址与 Key';
+  if (mode === 'glm') return 'GLM 准备就绪后即可直接聊天';
   if (!appInfo.dshInstalled) return 'DSH 是可选的；现在她会乖乖陪在桌面';
   if (!appInfo.dshProfileFound) return '打开一次 DSH 后会自动连接';
   if (!appInfo.dshPluginInstalled || appInfo.dshNeedsSetup) return '正在自动准备聊天连接';
@@ -7104,7 +7141,7 @@ function renderChatUi() {
       : !title
         ? '发送后自动建立陪伴会话'
         : chatSendPending
-          ? '消息已交给 DSH，正在等待…'
+          ? (isDshBridgeMode() ? '消息已交给 DSH，正在等待…' : '大肥鱼正在组织回复…')
           : '说点什么…';
   }
   if (chatSessionPickEl) {
@@ -7139,12 +7176,18 @@ function renderChatUi() {
     chatStopEl.title = canStop ? '停止陪伴会话当前这一轮' : '当前没有进行中的陪伴回合';
   }
   if (metaEl && activeAppView === 'chat') {
+    const mode = appInfo && appInfo.chatMode;
+    const onlineLabel = mode === 'dsh'
+      ? 'DSH 在线'
+      : (mode === 'api' ? 'API 在线' : 'GLM 在线');
     metaEl.textContent = !chatConnected
-      ? '本地待机'
+      ? (mode === 'api' ? 'API 待配置' : '本地待机')
       : title
-        ? (AGENT_ACTIVE_PHASES.has(chatPhase) ? '陪伴中' : 'DSH 在线')
+        ? (AGENT_ACTIVE_PHASES.has(chatPhase) ? '陪伴中' : onlineLabel)
         : '可自动建立陪伴会话';
-    metaEl.title = title ? `陪伴会话：${title}` : '聊天和工作使用两条独立绑定';
+    metaEl.title = mode === 'dsh'
+      ? (title ? `陪伴会话：${title}` : '聊天和工作使用两条独立绑定')
+      : (title || onlineLabel);
   }
 }
 
@@ -10290,8 +10333,11 @@ function normalizePhase(phase) { return phase; }
 function footHitZone() { return null; }
 function applyPointerInteraction(clientX, clientY) {
   // 鼠标落在模型 / dock / 面板上时取消穿透，让点击能进来；
-  // 落在空白处则恢复穿透，避免挡住桌面。
+  // 落在空白处则恢复穿透，且把 #stage 光标清回 default，彻底避免透明画布把 grab 抓手漏到底下窗口。
   const hit = interactiveAt(clientX, clientY);
+  if (stageEl && !dragging) {
+    stageEl.style.cursor = (hit === 'model' && dragEnabled) ? 'grab' : 'default';
+  }
   setIgnore(hit === '');
 }
 function setIgnore(ignore) {
@@ -12505,3 +12551,55 @@ if (document.readyState === 'loading') {
 } else {
   initChatModeSettings();
 }
+
+/* ── 二游更新日历与语音提醒 ── */
+(() => {
+  if (!window.pet || typeof window.pet.getGameCalendar !== 'function') return;
+  const card = document.getElementById('tdGameCalCard');
+  const openBtn = document.getElementById('tdGameCalOpenBtn');
+  const nextEl = document.getElementById('tdGameCalNext');
+  const subEl = document.getElementById('tdGameCalSub');
+
+  function renderGameCalPreview(snap) {
+    if (!snap || !nextEl) return;
+    const today = (snap.window && snap.window.today) || '';
+    const gMap = new Map(((snap.catalog) || []).map((g) => [g.id, g]));
+    const upcoming = (snap.events || []).filter((e) => e.date >= today);
+    if (!upcoming.length) {
+      nextEl.textContent = snap.updatedAt ? '近期暂无已选游戏日程' : '同步二游日程中…';
+      if (subEl) subEl.textContent = '点击查看倒计时与日历';
+      return;
+    }
+    const first = upcoming[0];
+    const g1 = gMap.get(first.gameId);
+    const diff = Math.round((new Date(first.date + 'T00:00:00') - new Date(today + 'T00:00:00')) / 86400000);
+    const ddTxt = diff === 0 ? '今天' : (diff === 1 ? '明天' : `${diff}天后`);
+    nextEl.textContent = `${ddTxt} · ${(g1 && g1.shortName) || first.gameId} ${first.title}`;
+    if (subEl) {
+      const vTxt = snap.config && snap.config.voiceEnabled ? '🔊语音开' : '🔇静音';
+      subEl.textContent = `未来3个月共 ${upcoming.length} 项 · ${vTxt} · 点击打开`;
+    }
+  }
+
+  const openWin = (e) => {
+    if (e) e.stopPropagation();
+    window.pet.openGameCalendarWindow().catch(() => {});
+  };
+  if (card) card.addEventListener('click', openWin);
+  if (openBtn) openBtn.addEventListener('click', openWin);
+
+  window.pet.getGameCalendar().then(renderGameCalPreview).catch(() => {});
+  if (typeof window.pet.onGameCalendarUpdate === 'function') {
+    window.pet.onGameCalendarUpdate(renderGameCalPreview);
+  }
+  if (typeof window.pet.onGameCalendarAlert === 'function') {
+    window.pet.onGameCalendarAlert((payload) => {
+      if (!payload || !payload.text) return;
+      if (payload.speak) {
+        speakChatReply(payload.text);
+      } else {
+        showSpeechBubble(payload.text);
+      }
+    });
+  }
+})();
