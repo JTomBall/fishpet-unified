@@ -1,7 +1,7 @@
 {
   "name": "FishPet-Unified",
   "productName": "fishpet",
-  "version": "1.4",
+  "version": "1.5",
   "private": true,
   "description": "大肥鱼桌宠 · 统合版（GLM / DSH / API 三模合一 + 云端模块按需下载）",
   "main": "main.js"

@@ -3226,7 +3226,7 @@ ipcMain.handle('pet:name-get', () => ({ ok: true, name: getPetName(), isCustom: 
 ipcMain.handle('pet:name-set', (_e, raw) => applyPetName(raw));
 const VERSION_QUERY_PATTERN = /^(?!.*(?:windows|win1[01]|操作系统|系统版本|显卡|驱动|bios|主板|python|node\.?js|java|chrome|edge|浏览器|微信|qq|游戏|steam|手机|ios|android|安卓|deepseek|glm|模型|dsh)).*(?:版本号|什么版本|哪个版本|哪一?个?版本|几版本|当前版本|现在.*版本|你是(?:第)?几版|你现在(?:第)?几版|大肥鱼(?:现在)?(?:第)?几版|你是(?:什么|哪个)版|查一?下?版本|看看版本|(?:是不是|是否|有没有|你是|这是|现在是).{0,4}最新版|你.*version|\bversion\b)/i;
 function getPetVersionInfo() {
-  let raw = '1.4';
+  let raw = '1.5';
   try {
     const p = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
     if (p && p.version) raw = String(p.version).trim();
@@ -3635,70 +3635,213 @@ function emitChatTurn(text) {
 
 // 模糊冲突反问与选项消歧状态机
 const { createIntentDisambiguator } = require('./intent_disambig');
+function isMobileAddonMissing() {
+  try {
+    const st = mobileNotifier && typeof mobileNotifier.publicState === 'function' ? mobileNotifier.publicState() : null;
+    return Boolean(st && st.addonMissing);
+  } catch {
+    return true;
+  }
+}
+
+function formatUnifiedRuntimeSummary() {
+  const modeLabel = activeChatMode === 'glm'
+    ? 'GLM 免费内置（开箱即聊）'
+    : (activeChatMode === 'api' ? '自定义 OpenAI 兼容 API' : 'DSH 桥接（本机 DeepSeek Harness）');
+  const addons = moduleManager.list();
+  const lines = addons.map((a) => '• ' + a.name + '：' + (a.installed ? '已安装' : '未安装'));
+  return '🧩 当前统合版状态（' + getPetVersionInfo().display + '）：\n'
+    + '• 聊天内核：' + modeLabel + '\n'
+    + '• 云端功能模块：\n' + lines.join('\n')
+    + '\n\n（随时可在「设置 → 连接与更新」切换内核或在「云端功能模块」一键装卸）';
+}
+
+function formatTelegramDesktopStatus() {
+  if (isMobileAddonMissing()) {
+    return '📱 你尚未安装云端模块「Telegram / Bark 手机推送」哦～去「设置 → 云端功能模块」点击一键安装后再配置 Bot Token / Chat ID 即可启用！';
+  }
+  const tgReady = Boolean(mobileNotifier && mobileNotifier.telegramReady && mobileNotifier.telegramReady());
+  const barkReady = Boolean(mobileNotifier && mobileNotifier.barkConfigured && mobileNotifier.barkConfigured());
+  const curTarget = getTelegramChatTarget();
+  const voiceOn = !(mobileNotifier && mobileNotifier.config && mobileNotifier.config.telegram && mobileNotifier.config.telegram.sendVoice === false);
+  return '📱 当前手机推送 / Telegram 状态：\n'
+    + '• Telegram 通道：' + (tgReady ? '已就绪 ✅' : '未配置或未开启') + '\n'
+    + '• Bark 推送：' + (barkReady ? '已配置 ✅' : '未配置') + '\n'
+    + '• 当前发送目标：' + (curTarget === 'work' ? '📋 /work 主工作区' : '💬 /chat 大肥鱼陪聊') + '\n'
+    + '• 当前接收范围：' + formatReceiveScopeStatus() + '\n'
+    + '• Telegram /chat 语音朗读：' + (voiceOn ? '🔊 已开启' : '🔇 已关闭');
+}
+
 const intentDisambig = createIntentDisambiguator({
-  hasPublicUpdate: false,
+  hasPublicUpdate: true,
   extraOptionProviders: {
     refresh: () => [
       {
-        action: 'pw_refresh',
-        label: '立即复查全部海外商品盯梢（当前 ' + priceWatch.getSnapshot().items.length + ' 项）',
-        matchRe: /(?:商品|盯梢|价格|库存|货)/i,
-      },
-      {
-        action: 'market_refresh',
-        label: '刷新并播报自选股票 / 外汇行情',
-        matchRe: /(?:行情|股票|外汇|大盘|指数|汇率|基金)/i,
+        action: 'update_check',
+        label: '检查统合版新版本更新',
+        matchRe: /(?:更新|新版|版本|升级)/i,
       },
     ],
-    status: () => [
-      {
-        action: 'pw_list',
-        label: '查看海外商品盯梢列表（当前 ' + priceWatch.getSnapshot().items.length + ' 项）',
-        matchRe: /(?:商品|盯梢|价格|库存)/i,
-      },
-      {
-        action: 'market_refresh',
-        label: '查看自选股票 / 外汇行情',
-        matchRe: /(?:行情|股票|外汇|大盘|指数|汇率|基金)/i,
-      },
-    ],
-    clear: () => {
-      const count = priceWatch.getSnapshot().items.length;
-      return [
+    status: () => {
+      const opts = [
         {
-          action: 'pw_clear_all',
-          label: '清空全部海外商品盯梢（当前 ' + count + ' 项）',
-          matchRe: /(?:清空|全部|商品|盯梢)/i,
-        },
-        {
-          action: 'pw_list',
-          label: '查看当前在盯商品列表（再单独选删哪一项）',
-          matchRe: /(?:列表|查看|单独|哪一)/i,
+          action: 'unified_runtime_status',
+          label: '查看当前聊天内核与云端功能模块状态',
+          matchRe: /(?:内核|模块|组件|插件|模式|云端)/i,
         },
       ];
+      if (!isMobileAddonMissing()) {
+        opts.push({
+          action: 'tg_status',
+          label: '查看 Telegram / Bark 手机推送与接收模式状态',
+          matchRe: /(?:telegram|tg|telebot|电报|手机|推送|bark)/i,
+        });
+      }
+      return opts;
     },
+    clear: () => [],
   },
   customDetectors: [
+    // 1. Bare "更新 / 更新一下" -> public Unified update check vs version query
     (s) => {
-      if (/^(?:帮我|请)?(?:更新|更新一下)[吧呀呢哦~～!！。.s]*$/i.test(s)) {
+      if (/^(?:帮我|请)?(?:更新|更新一下|升级|升级一下)[吧呀呢哦~～!！。.\s]*$/i.test(s)) {
         return {
-          topic: 'private_update',
-          question: '你想让我更新或查看哪一项呀？（直接回数字就行）',
+          topic: 'unified_update',
+          question: '你是想检查大肥鱼统合版更新吗？（直接回数字就行）',
           options: [
             {
-              action: 'pw_refresh',
-              label: '立即复查全部海外商品盯梢价格与库存',
-              matchRe: /(?:商品|盯梢|价格|库存)/i,
-            },
-            {
-              action: 'market_refresh',
-              label: '刷新并播报自选股票 / 外汇行情',
-              matchRe: /(?:行情|股票|外汇|大盘|指数|汇率|基金)/i,
+              action: 'update_check',
+              label: '检查统合版最新版本（有新版可一键热更）',
+              matchRe: /(?:检查|新版|更新|升级|补丁)/i,
             },
             {
               action: 'version_query',
-              label: '查看桌宠当前版本号',
-              matchRe: /(?:版本|桌宠)/i,
+              label: '查看当前版本号与运行模式',
+              matchRe: /(?:版本|几版|当前)/i,
+            },
+          ],
+        };
+      }
+      return null;
+    },
+    // 2. Ambiguous Telegram / mobile send without body or explicit "测试"
+    (s) => {
+      const bareTgSend = /^(?:请|帮我|麻烦)?(?:向我|给我|往我|发到|推到|推送到|给|向|往)?(?:我)?(?:的)?(?:telegram|tg|telebot|电报|手机)(?:里|上)?(?:发|发送|推|推送)(?:一?个|一?条|一?下)?(?:消息|通知|信息)?[吧呀呢哦?？!！。.~～\s]*$/i;
+      const barePush = /^(?:请|帮我|麻烦)?(?:推送|发个?推送|手机推送|发个?消息到手机|给手机发个?消息)(?:一下)?[吧呀呢哦?？!！。.~～\s]*$/i;
+      if ((bareTgSend.test(s) || barePush.test(s)) && !/(?:测试|test|[：:]\s*\S)/i.test(s)) {
+        return {
+          topic: 'telegram_send',
+          question: '你想怎么使用 Telegram / 手机推送呀？（直接回数字就行）',
+          options: [
+            {
+              action: 'tg_send_test',
+              label: '立即发一条 Telegram 测试消息',
+              matchRe: /(?:测试|test|试一?下|发测试)/i,
+            },
+            {
+              action: 'tg_status',
+              label: '查看当前 Telegram / Bark 推送与接收模式状态',
+              matchRe: /(?:状态|查看|模式|配置)/i,
+            },
+            {
+              action: 'tg_send_hint',
+              label: '查看桌面直发自定义消息用法示例',
+              matchRe: /(?:示例|用法|怎么发|格式)/i,
+            },
+          ],
+        };
+      }
+      return null;
+    },
+    // 3. Ambiguous "切换模式 / 换个模式 / 模式状态" (Chat Backend vs Telegram /work & /chat)
+    (s) => {
+      if (/^(?:帮我|请)?(?:切换|换一?个|改一?下|看看|查一?下)?(?:当前|现在)?(?:的)?(?:模式|收发模式|连接模式)[吧呀呢哦?？!！。.~～\s]*$/i.test(s)) {
+        const opts = [
+          {
+            action: 'unified_runtime_status',
+            label: '查看当前聊天内核（GLM / DSH / API）与云端组件状态',
+            matchRe: /(?:内核|glm|dsh|api|组件|模块)/i,
+          },
+        ];
+        if (!isMobileAddonMissing()) {
+          opts.push(
+            {
+              action: 'tg_mode_work',
+              label: '切换 Telegram 到 /work 工作模式（严格单侧，空闲 10 分钟解除）',
+              matchRe: /(?:work|工作|工作区)/i,
+            },
+            {
+              action: 'tg_mode_chat',
+              label: '切换 Telegram 到 /chat 陪聊模式（严格单侧，5 分钟无输入静默解除）',
+              matchRe: /(?:chat|聊天|陪聊)/i,
+            },
+            {
+              action: 'tg_status',
+              label: '查看当前 Telegram 接收模式与语音状态',
+              matchRe: /(?:telegram|tg|推送|状态)/i,
+            }
+          );
+        }
+        if (opts.length >= 2) {
+          return {
+            topic: 'mode_switch',
+            question: '你想查看或切换哪一种模式呀？（直接回数字就行）',
+            options: opts,
+          };
+        }
+      }
+      return null;
+    },
+    // 4. Ambiguous voice toggle ("关掉语音 / 打开朗读 / 语音开关 / 静音") when desktop vs Telegram is unspecified
+    (s) => {
+      if (/(?:telegram|tg|telebot|电报|手机|桌面|桌宠|电脑|系统音量|扬声器|耳机)/i.test(s)) return null;
+      const offRe = /^(?:帮我|请)?(?:关|关掉|关闭|停止|取消|别发|不要)(?:一下)?(?:语音|朗读|语音朗读|说话|配音)[了吧呀呢哦啦~～!！。.\s]*$/i;
+      const onRe = /^(?:帮我|请)?(?:开|打开|开启|恢复|启用)(?:一下)?(?:语音|朗读|语音朗读|配音)[了吧呀呢哦啦~～!！。.\s]*$/i;
+      const toggleRe = /^(?:帮我|请)?(?:切换|调整|看看)?(?:语音|朗读|语音朗读)(?:开关|状态)[吧呀呢哦?？!！。.~～\s]*$/i;
+      if (!offRe.test(s) && !onRe.test(s) && !toggleRe.test(s)) return null;
+      if (isMobileAddonMissing()) return null;
+      const desired = offRe.test(s) ? false : (onRe.test(s) ? true : null);
+      const desktopOn = petPrefs.voiceEnabled !== false;
+      const tgOn = !(mobileNotifier && mobileNotifier.config && mobileNotifier.config.telegram && mobileNotifier.config.telegram.sendVoice === false);
+      const verb = desired === false ? '关闭' : (desired === true ? '开启' : '切换');
+      return {
+        topic: 'voice_scope',
+        question: '你想' + verb + '哪一侧的语音朗读呀？（直接回数字就行）',
+        options: [
+          {
+            action: 'desktop_voice_set',
+            payload: { enabled: desired === null ? !desktopOn : desired },
+            label: verb + '桌面桌宠语音朗读（当前：' + (desktopOn ? '已开启' : '已关闭') + '）',
+            matchRe: /(?:桌面|桌宠|本地|电脑)/i,
+          },
+          {
+            action: 'tg_voice_set',
+            payload: { enabled: desired === null ? !tgOn : desired },
+            label: verb + ' Telegram /chat 语音条朗读（当前：' + (tgOn ? '已开启' : '已关闭') + '）',
+            matchRe: /(?:telegram|tg|telebot|电报|手机|语音条)/i,
+          },
+        ],
+      };
+    },
+    // 5. Ambiguous bare "重启 / 重启一下" -> FishPet vs Windows PC
+    (s) => {
+      if (/(?:桌宠|大肥鱼|小肥鱼|鱼鱼|应用|程序|软件|电脑|主机|系统|windows|路由器|网卡)/i.test(s)) return null;
+      if (/^(?:帮我|请|麻烦)?(?:重启|重新启动)(?:一下)?[吧呀呢哦?？!！。.~～\s]*$/i.test(s)) {
+        return {
+          topic: 'restart_scope',
+          question: '你是想重启大肥鱼桌宠，还是重启电脑呀？（直接回数字就行）',
+          zeroLabel: '都不是，先取消',
+          zeroMode: 'cancel',
+          options: [
+            {
+              action: 'restart_pet',
+              label: '重启大肥鱼桌宠（几秒后自动回来）',
+              matchRe: /(?:桌宠|大肥鱼|鱼|应用|程序)/i,
+            },
+            {
+              action: 'reboot_pc_confirm',
+              label: '重启 Windows 电脑（进入二次确认）',
+              matchRe: /(?:电脑|系统|主机|windows|关机)/i,
             },
           ],
         };
@@ -3761,31 +3904,81 @@ async function handlePetAgentSend(payload, sendOpts = {}) {
       else emitChatTurn('好哒，已经全部停止啦～');
       return localAck();
     }
-    if (act === 'pw_list') {
-      emitChatTurn('🛍 当前海外商品盯梢列表：\n' + priceWatch.formatBriefText());
-      return localAck();
-    }
-    if (act === 'pw_clear_all') {
-      const r = priceWatch.clearAll();
-      emitChatTurn(r.count > 0 ? ('好哒，已经帮你清空全部 ' + r.count + ' 个商品盯梢啦～') : '当前本来就没有在盯梢的商品哦～');
-      return localAck();
-    }
-    if (act === 'pw_remove_one') {
-      const id = opt.payload && opt.payload.id;
-      const r = priceWatch.removeItem(id || '');
-      emitChatTurn(r.ok ? ('好哒，已停止盯梢「' + (r.removed.title || r.removed.url) + '」～') : '这条商品已经不在盯梢列表里啦～');
-      return localAck();
-    }
-    if (act === 'pw_refresh') {
-      emitChatTurn('好呀，正在为你逐个复查盯梢商品的最新价格和库存，稍等几秒…');
+    if (act === 'update_check') {
+      emitChatTurn('好呀，我帮你查一下统合版有没有新版本…');
       (async () => {
-        await priceWatch.refreshAll({ emitAlerts: true });
-        emitChatTurn('🛍 复查完成！当前状态：\n' + priceWatch.formatBriefText());
-      })().catch(() => {});
+        try {
+          const st = await updater.check(true);
+          if (st && st.hasUpdate) {
+            emitChatTurn('查到新版本 ' + (st.latestLabel || st.latestVersion) + ' 啦！去「设置 → 连接与更新」点「一键更新」就能自动拉取增量补丁重启升级～');
+          } else {
+            emitChatTurn('目前已经是最新版本（' + getPetVersionInfo().display + '）啦～');
+          }
+        } catch (err) {
+          emitChatTurn('检查更新失败了：' + ((err && err.message) || '网络异常'));
+        }
+      })();
       return localAck();
     }
-    if (act === 'market_refresh') {
-      return await handlePetAgentSend({ ...payload, text: '刷新并看看当前自选行情' }, { skipDisambig: true, forcedIntent: 'market_refresh' });
+    if (act === 'unified_runtime_status') {
+      emitChatTurn(formatUnifiedRuntimeSummary());
+      return localAck();
+    }
+    if (act === 'tg_status') {
+      emitChatTurn(formatTelegramDesktopStatus());
+      return localAck();
+    }
+    if (act === 'tg_send_test') {
+      return await handlePetAgentSend({ ...payload, text: '向我telegram发个测试消息' }, { skipDisambig: true });
+    }
+    if (act === 'tg_send_hint') {
+      emitChatTurn('在桌面聊天框直接说「给 telegram 发消息：要发的内容」就能直发到你手机 Telegram；或者说「向我 telegram 发个测试消息」测试通道哦～');
+      return localAck();
+    }
+    if (act === 'tg_mode_work' || act === 'tg_mode_chat') {
+      if (isMobileAddonMissing()) {
+        emitChatTurn(formatTelegramDesktopStatus());
+        return localAck();
+      }
+      const nextTarget = act === 'tg_mode_work' ? 'work' : 'chat';
+      if (nextTarget === 'work' && activeChatMode !== 'dsh') {
+        emitChatTurn('当前聊天内核是「' + (activeChatMode === 'glm' ? 'GLM 免费内置' : '自定义 API') + '」，未连接本机 DSH 工作区，建议保持 Telegram /chat 陪聊模式，或在「设置 → 连接与更新」切到 DSH 桥接后再用 /work～');
+        return localAck();
+      }
+      setTelegramChatTarget(nextTarget);
+      if (nextTarget === 'work') {
+        armWorkStrictLock();
+        flushHeldMessages('work').catch(() => {});
+        emitChatTurn('好哒，已将 Telegram 切换到 📋 /work 工作模式（严格仅接收主工作区结果，空闲 10 分钟后自动解除并补推暂存消息）～');
+      } else {
+        enterChatStrictMode();
+        flushHeldMessages('chat').catch(() => {});
+        emitChatTurn('好哒，已将 Telegram 切回 💬 /chat 陪聊模式（严格仅接收陪聊消息，5 分钟无输入静默解除并补推暂存消息）～');
+      }
+      return localAck();
+    }
+    if (act === 'desktop_voice_set') {
+      const nextOn = Boolean(opt.payload && opt.payload.enabled);
+      petPrefs.voiceEnabled = nextOn;
+      savePrefs();
+      emitChatTurn(nextOn ? '🔊 好哒，已开启桌面桌宠语音朗读啦～' : '🔇 好哒，已关闭桌面桌宠语音朗读（随时可以再叫我打开）～');
+      return localAck();
+    }
+    if (act === 'tg_voice_set') {
+      if (isMobileAddonMissing()) {
+        emitChatTurn(formatTelegramDesktopStatus());
+        return localAck();
+      }
+      const nextOn = Boolean(opt.payload && opt.payload.enabled);
+      if (mobileNotifier && mobileNotifier.config && mobileNotifier.config.telegram) {
+        mobileNotifier.config.telegram.sendVoice = nextOn;
+        if (typeof mobileNotifier.saveConfig === 'function') mobileNotifier.saveConfig();
+      }
+      emitChatTurn(nextOn ? '🔊 好哒，已开启 Telegram /chat 外部语音条朗读啦～' : '🔇 好哒，已关闭 Telegram /chat 语音条朗读（之后只发文字，随时可再开）～');
+      return localAck();
+    }
+    if (act === 'reboot_pc_confirm') {
+      return await handlePetAgentSend({ ...payload, text: '帮我重启电脑' }, { skipDisambig: true });
     }
     if (act === 'hw_temp') {
       return await handlePetAgentSend({ ...payload, text: '请告诉我现在本机 CPU 和显卡的硬件温度' }, { skipDisambig: true, forcedIntent: 'hw_temp' });
@@ -3861,13 +4054,37 @@ async function handlePetAgentSend(payload, sendOpts = {}) {
       emitChatTurn(line);
       return localAck();
     }
-    // 0.35 聊天面板直接触发 Telegram / 手机推送测试或发送指定消息（本地直接走 mobileNotifier，绝不让 AI 幻觉吐 DSML 工具标签）
+    // 0.35 桌面端快捷控制：云端功能模块查询 + Telegram 推送测试 / 直发 / 模式与语音控制
     {
+      if (/^(?:帮我|请)?(?:看看|查一?下|查看|列出)?(?:当前|已装|已安装)?(?:的)?(?:云端(?:功能)?(?:模块|组件)|扩展(?:模块|组件|插件)|装了哪些(?:插件|组件|模块))[吧呀呢哦?？!！。.~～\s]*$/i.test(trimmedText)) {
+        emitChatTurn(formatUnifiedRuntimeSummary());
+        return localAck();
+      }
+      if (/^(?:帮我|请)?(?:看看|查一?下|查看)?(?:当前)?(?:telegram|tg|telebot|电报|手机推送)(?:的)?(?:状态|模式|配置|情况)[吧呀呢哦?？!！。.~～\s]*$/i.test(trimmedText)) {
+        emitChatTurn(formatTelegramDesktopStatus());
+        return localAck();
+      }
+      const tgVoiceExplicit = trimmedText.match(/^(?:帮我|请)?(关|关掉|关闭|停止|静音|开|打开|开启|恢复)(?:一下)?(?:telegram|tg|telebot|电报|手机)(?:的|侧|端)?(?:语音|朗读|语音朗读|语音条)[吧呀呢哦啦~～!！。.\s]*$/i);
+      if (tgVoiceExplicit) {
+        const nextOn = /^(?:开|打开|开启|恢复)$/.test(tgVoiceExplicit[1]);
+        return await executeDisambiguatedOption({ action: 'tg_voice_set', payload: { enabled: nextOn } });
+      }
+      if (/^(?:帮我|请)?(?:把)?(?:telegram|tg|telebot|电报)(?:切|切换|调)?(?:到|成|为)?(?:工作|work)(?:模式|区)?[吧呀呢哦~～!！。.\s]*$/i.test(trimmedText)) {
+        return await executeDisambiguatedOption({ action: 'tg_mode_work' });
+      }
+      if (/^(?:帮我|请)?(?:把)?(?:telegram|tg|telebot|电报)(?:切|切换|切回|调)?(?:到|回|成|为)?(?:聊天|陪聊|chat)(?:模式)?[吧呀呢哦~～!！。.\s]*$/i.test(trimmedText)) {
+        return await executeDisambiguatedOption({ action: 'tg_mode_chat' });
+      }
+
       const tgTestRe = /^(?:请|帮我|麻烦)?(?:向我|给我|往我|发到|推到|推送到|给|向|往)?(?:我)?(?:的)?(?:telegram|tg|telebot|电报|手机)(?:里|上)?(?:发|发送|推|推送)(?:一?个|一?条)?(?:测试|test)(?:消息|通知|一下)?[吧呀呢哦~～!！。.\s]*$/i;
       const tgTestRe2 = /^(?:请|帮我|麻烦)?(?:测试|测一下|发个?测试)(?:一下)?(?:telegram|tg|telebot|电报|手机)(?:推送|通知|消息|通道)?[吧呀呢哦~～!！。.\s]*$/i;
       const tgCustomMatch = trimmedText.match(/^(?:请|帮我|麻烦)?(?:向我|给我|往我|发到|推到|推送到|给|向|往)?(?:我)?(?:的)?(?:telegram|tg|telebot|电报)(?:里|上)?(?:发|发送|推|推送)(?:一?条|一?句|消息|通知)?[：:\s]+(.+)$/i);
       if (tgTestRe.test(trimmedText) || tgTestRe2.test(trimmedText)) {
         (async () => {
+          if (isMobileAddonMissing()) {
+            emitChatTurn(formatTelegramDesktopStatus());
+            return;
+          }
           if (!mobileNotifier || !mobileNotifier.telegramReady()) {
             emitChatTurn('当前 Telegram 推送还没配置好或未开启哦，去「设置 → 手机推送」检查一下 Bot Token 和 Chat ID 吧～');
             return;
@@ -3886,6 +4103,10 @@ async function handlePetAgentSend(payload, sendOpts = {}) {
       if (tgCustomMatch && tgCustomMatch[1] && tgCustomMatch[1].trim()) {
         const msgBody = tgCustomMatch[1].trim();
         (async () => {
+          if (isMobileAddonMissing()) {
+            emitChatTurn(formatTelegramDesktopStatus());
+            return;
+          }
           if (!mobileNotifier || !mobileNotifier.telegramReady()) {
             emitChatTurn('当前 Telegram 推送还没配置好哦，去「设置 → 手机推送」检查一下吧～');
             return;
@@ -5193,25 +5414,60 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
       return;
     }
   }
-  // 0.8 /market 或口语行情查询（与桌面端 MARKET_QUERY_PATTERN 完全对齐）
-  if (
-    /^\/market(@\w+)?$/i.test(trimmed)
-    || (getTelegramChatTarget() !== 'work' && (
-      MARKET_QUERY_PATTERN.test(trimmed)
-      || /^(?:看看|查一下)?(?:自选)?(?:行情|股市|大盘|日经|TOPIX|指数|汇率)[吗呢呀？?。]*$/i.test(trimmed)
-    ))
-  ) {
-    try {
-      await marketWatch.refreshAll({ emitAlerts: false });
-      const brief = marketWatch.formatBriefText();
-      await notifier.sendTelegramMessage('📊 当前自选行情：\n' + brief, {
-        chatId,
-        replyMarkup: { inline_keyboard: [[{ text: '🔄 再刷新一次', callback_data: 'mkt:refresh:ALL' }]] },
-      });
-    } catch (error) {
-      await notifier.sendTelegramMessage('拉取行情失败了：' + ((error && error.message) || '网络异常'), { chatId });
+  // 0.8 手机端中文口语快捷映射 & 模糊指令双按钮消歧（不拦截 /work 下的长正文指令）
+  {
+    const curTarget = getTelegramChatTarget();
+    // 明确中文切回 /chat（即使当前在 /work 也能短口令安全切回）
+    if (/^(?:切回|切换回?|回到|进入|退出工作|改回)?(?:大肥鱼)?(?:陪聊|聊天)(?:模式)?[吧呀呢哦~～!！。.\s]*$/i.test(trimmed) || /^退出工作(?:模式|区)?[吧呀呢哦~～!！。.\s]*$/i.test(trimmed)) {
+      trimmed = '/chat';
+    } else if (curTarget !== 'work' && /^(?:切|切换|进入|转到)(?:到)?(?:主)?工作(?:模式|区)[吧呀呢哦~～!！。.\s]*$/i.test(trimmed)) {
+      trimmed = '/work';
+    } else if (/^(?:现在是什么模式|当前模式|查看模式|看看模式|当前接收模式|看看目标|当前目标)[吗呢呀?？!！。.\s]*$/i.test(trimmed)) {
+      trimmed = '/target';
+    } else if (curTarget !== 'work' && /^(?:帮我|请)?(?:关|关掉|关闭|停止|别发|不要|静音)(?:一下)?(?:语音|朗读|语音朗读|语音条)[了吧呀呢哦啦~～!！。.\s]*$/i.test(trimmed)) {
+      trimmed = '/voice off';
+    } else if (curTarget !== 'work' && /^(?:帮我|请)?(?:开|打开|开启|恢复|启用)(?:一下)?(?:语音|朗读|语音朗读|语音条)[了吧呀呢哦啦~～!！。.\s]*$/i.test(trimmed)) {
+      trimmed = '/voice on';
+    } else if (curTarget !== 'work' && /^(?:语音开关|朗读开关|看看语音|语音状态)[吗呢呀?？!！。.\s]*$/i.test(trimmed)) {
+      trimmed = '/voice';
+    } else if (curTarget !== 'work' && /^(?:帮我|请)?(?:切换模式|换个?模式|改一?下?模式)[吧呀呢哦?？!！。.\s]*$/i.test(trimmed)) {
+      const voiceOn = notifier.config.telegram.sendVoice !== false;
+      await notifier.sendTelegramMessage(
+        '你想切换哪一项呀？直接点下方按钮就行～\n当前状态：' + formatReceiveScopeStatus(),
+        {
+          chatId,
+          replyMarkup: {
+            inline_keyboard: [
+              [
+                { text: '📋 切到 /work 主工作区', callback_data: 'tgtarget:work' },
+                { text: '💬 切回 /chat 陪聊', callback_data: 'tgtarget:chat' },
+              ],
+              [
+                { text: voiceOn ? '🔇 关闭 /chat 语音朗读' : '🔊 开启 /chat 语音朗读', callback_data: 'tgvoice:' + (voiceOn ? 'off' : 'on') },
+              ],
+            ],
+          },
+        }
+      );
+      return;
+    } else if (curTarget !== 'work' && /^(?:帮我|请|麻烦)?(?:重启|重新启动)(?:一下)?[吧呀呢哦?？!！。.\s]*$/i.test(trimmed)) {
+      await notifier.sendTelegramMessage(
+        '你是想重启大肥鱼桌宠，还是重启家里电脑呀？点按钮确认一下防误触～',
+        {
+          chatId,
+          replyMarkup: {
+            inline_keyboard: [
+              [
+                { text: '🔄 重启大肥鱼桌宠', callback_data: 'tgpower:restart_pet' },
+                { text: '💻 重启电脑（8秒后）', callback_data: 'tgpower:reboot_pc' },
+              ],
+              [{ text: '❌ 算了，取消', callback_data: 'tgpower:cancel' }],
+            ],
+          },
+        }
+      );
+      return;
     }
-    return;
   }
 
   // 2026-12-07：诊断——记录进入 /work /chat /voice /target 处理
@@ -5360,50 +5616,6 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
     return;
   }
 
-  // 2. /fan 查看或调节 ASUS 风扇
-  if (/^\/fan(@\w+)?(\s+.*)?$/i.test(trimmed)) {
-    const arg = trimmed.replace(/^\/fan(@\w+)?/i, '').trim();
-    const listRes = await runFanCtl(['list']);
-    const fans = listRes && listRes.ok && Array.isArray(listRes.value) ? listRes.value : [];
-    if (!fans.length) {
-      await notifier.sendTelegramMessage('没有读到可控制的 ASUS 风扇通道（确认 lhm-fanctl.exe 可用）。', { chatId });
-      return;
-    }
-    if (!arg) {
-      const lines = fans.map((f) => `• ${f.name}: ${f.rpm != null ? Math.round(f.rpm) + ' RPM' : ''}${f.value != null ? ' (' + Math.round(f.value) + '%)' : ''}`);
-      await notifier.sendTelegramMessage('当前 ASUS 风扇：\n' + lines.join('\n') + '\n\n用法：/fan 65（全部设为 65%）或 /fan Fan #1 70', { chatId });
-      return;
-    }
-    const numOnly = arg.match(/^(\d{1,3})%?$/);
-    if (numOnly) {
-      const target = Math.max(0, Math.min(100, Number(numOnly[1])));
-      const okNames = [];
-      for (const f of fans) {
-        if (!f || !f.name) continue;
-        const r = await runFanCtl(['set', f.name, String(target)]);
-        if (r && r.ok) okNames.push(f.name);
-      }
-      await notifier.sendTelegramMessage(
-        okNames.length ? `已把 ${okNames.join('、')} 调整到 ${target}% 啦～` : '风扇调整失败，请检查管理员权限。',
-        { chatId }
-      );
-      return;
-    }
-    const named = arg.match(/^(.+?)\s+(\d{1,3})%?$/);
-    if (named) {
-      const name = named[1].trim();
-      const target = Math.max(0, Math.min(100, Number(named[2])));
-      const r = await runFanCtl(['set', name, String(target)]);
-      await notifier.sendTelegramMessage(
-        r && r.ok ? `已把 ${name} 调整到 ${target}%～` : `调节 ${name} 失败：${(r && r.error) || '未知错误'}`,
-        { chatId }
-      );
-      return;
-    }
-    await notifier.sendTelegramMessage('格式不太对哦～请发 /fan 查看列表，或发 /fan 65 / /fan Fan #1 70。', { chatId });
-    return;
-  }
-
   // 3. /screen 远程截屏（受锁屏和隐私软件保护）
   if (/^\/screen(@\w+)?$/i.test(trimmed) || (getTelegramChatTarget() !== 'work' && /^(?:请|麻烦|帮我)?(?:看看|发张|截个?)?(?:家里电脑)?(?:屏幕|截屏|截图)(?:看看|给我)?[吧呀呢哦？?。]*$/i.test(trimmed))) {
     try {
@@ -5445,7 +5657,7 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
   try {
     const st = await agentTransport.status();
     if (!st || !st.connected) {
-      await notifier.sendTelegramMessage('家里电脑的 DSH 暂时没连上，不过 /status、/fan、/screen 都可以正常用哦～', { chatId });
+      await notifier.sendTelegramMessage('家里电脑的聊天通道暂时没连上，不过 /status、/screen、/reminders、/restart 都可以正常用哦～', { chatId });
       return;
     }
     const targetChannel = getTelegramChatTarget();
@@ -5638,6 +5850,46 @@ const reminderCenter = createReminderCenter({
 
 async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId, data, notifier }) {
   const parts = String(data || '').split(':');
+  if (parts[0] === 'tgtarget') {
+    const next = parts[1] === 'work' ? 'work' : 'chat';
+    if (next === 'work' && activeChatMode !== 'dsh') {
+      await notifier.answerCallbackQuery(callbackQueryId, '当前非 DSH 模式，无法使用 /work');
+      await notifier.sendTelegramMessage('当前大肥鱼运行在「' + (activeChatMode === 'glm' ? 'GLM 免费内置' : '自定义 API') + '」模式，未连接本机 DSH 工作区，请继续使用 /chat 或先在桌面设置切到 DSH 桥接～', { chatId });
+      return;
+    }
+    setTelegramChatTarget(next);
+    if (next === 'work') {
+      armWorkStrictLock(chatId);
+      await notifier.answerCallbackQuery(callbackQueryId, '已切到 /work 主工作区 📋');
+      await notifier.sendTelegramMessage('📋 已切到 /work 主工作区（严格仅接收主工作区结果，空闲 10 分钟解除并补推）。', { chatId });
+      await flushHeldMessages('work', chatId);
+    } else {
+      enterChatStrictMode(chatId);
+      await notifier.answerCallbackQuery(callbackQueryId, '已切回 /chat 陪聊 💬');
+      await notifier.sendTelegramMessage('💬 已切回 /chat 大肥鱼陪聊（严格仅接收陪聊，5 分钟无输入静默解除并补推）。', { chatId });
+      await flushHeldMessages('chat', chatId);
+    }
+    return;
+  }
+  if (parts[0] === 'tgpower') {
+    const act = parts[1] || '';
+    if (act === 'restart_pet') {
+      await notifier.answerCallbackQuery(callbackQueryId, '正在重启大肥鱼桌宠…');
+      if (messageId) await notifier.editTelegramMessageText(chatId, messageId, '🔄 收到，家里电脑上的大肥鱼这就重启，几秒后回来～');
+      setTimeout(() => restartPetApp('telegram'), 700);
+      return;
+    }
+    if (act === 'reboot_pc') {
+      const def = POWER_ACTIONS.reboot;
+      await notifier.answerCallbackQuery(callbackQueryId, '8 秒后重启电脑…');
+      if (messageId) await notifier.editTelegramMessageText(chatId, messageId, '💻 收到，' + def.tip + '～');
+      setTimeout(() => { try { executePowerAction('reboot'); } catch (e) {} }, 800);
+      return;
+    }
+    await notifier.answerCallbackQuery(callbackQueryId, '已取消');
+    if (messageId) await notifier.editTelegramMessageText(chatId, messageId, '已取消重启操作～');
+    return;
+  }
   if (parts[0] === 'tgvoice') {
     const nextOn = parts[1] === 'on';
     notifier.config.telegram.sendVoice = nextOn;

@@ -678,7 +678,6 @@ class MobileNotifier {
       if (!this.telegramConfigured()) return { ok: false, skipped: 'not-configured' };
       const commands = [
         { command: 'status', description: '电脑状态 / 温度' },
-        { command: 'fan', description: '查看或调节风扇（/fan 65）' },
         { command: 'screen', description: '远程截屏' },
         { command: 'say', description: '让桌宠说话（/say 内容）' },
         { command: 'reminders', description: '查看待触发提醒' },
