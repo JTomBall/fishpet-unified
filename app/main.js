@@ -38,6 +38,8 @@ const localServer = require('./server');
 const { AgentTransport: PubAgentTransport, readBridgeDiscovery } = require('./agent_transport');
 const { AgentTransport: GlmAgentTransport } = require('./glm_agent_transport');
 const glmDefaults = require('./glm_defaults');
+const aiService = require('./ai_service');
+global.fishPetAi = aiService;
 const { createModuleManager } = require('./module_manager');
 const { createWhatsNewController } = require('./whats_new');
 const { createMigrationWizardController } = require('./migration_wizard');
@@ -502,6 +504,7 @@ function resolveActiveChatMode(config = {}) {
 
 let activeChatMode = 'glm';
 const moduleManager = createModuleManager({ rootDir: ROOT, log });
+aiService.configure({ userDataDir: app.getPath('userData'), getActiveMode: () => activeChatMode });
 
 function loadAgentTransport() {
   let config = {};
@@ -2542,6 +2545,12 @@ ipcMain.handle('pet:restart-now', () => {
   return { ok: true };
 });
 
+// ---------- 暴露公共免费 GLM 智能接口（供内置模块 / 渲染端 / 云端扩展模块统一调用） ----------
+ipcMain.handle('pet:ai-status', () => aiService.status());
+ipcMain.handle('pet:ai-complete', async (_event, options) => aiService.complete(options));
+ipcMain.handle('pet:ai-complete-json', async (_event, options) => aiService.completeJson(options));
+ipcMain.handle('pet:ai-vision', async (_event, options) => aiService.vision(options));
+
 // ---------- 风扇控制（ASUS 自用版） ----------
 // 通过 app/tools/lhm-fanctl.exe 直接操作主板上的 NCT6798D 控制通道，
 // 不依赖 Armoury Crate 的界面，也不受它 WebView 起不来的影响。
@@ -3217,7 +3226,7 @@ ipcMain.handle('pet:name-get', () => ({ ok: true, name: getPetName(), isCustom: 
 ipcMain.handle('pet:name-set', (_e, raw) => applyPetName(raw));
 const VERSION_QUERY_PATTERN = /^(?!.*(?:windows|win1[01]|操作系统|系统版本|显卡|驱动|bios|主板|python|node\.?js|java|chrome|edge|浏览器|微信|qq|游戏|steam|手机|ios|android|安卓|deepseek|glm|模型|dsh)).*(?:版本号|什么版本|哪个版本|哪一?个?版本|几版本|当前版本|现在.*版本|你是(?:第)?几版|你现在(?:第)?几版|大肥鱼(?:现在)?(?:第)?几版|你是(?:什么|哪个)版|查一?下?版本|看看版本|(?:是不是|是否|有没有|你是|这是|现在是).{0,4}最新版|你.*version|\bversion\b)/i;
 function getPetVersionInfo() {
-  let raw = '1.1';
+  let raw = '1.2';
   try {
     const p = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
     if (p && p.version) raw = String(p.version).trim();
@@ -5481,6 +5490,15 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
     pendingTelegramChat = { chatId, channel: targetChannel, messages: [], delta: '', timer, deliver };
 
     const timeTag = formatCurrentTimeTag();
+    if (targetChannel === 'work' && activeChatMode !== 'dsh') {
+      clearTimeout(timer);
+      pendingTelegramChat = null;
+      await notifier.sendTelegramMessage(
+        '当前大肥鱼运行在「' + (activeChatMode === 'glm' ? 'GLM 免费内置' : '自定义 API 直连') + '」模式，未连接本机 DSH 工作区。请发 /chat 直接与大肥鱼聊天，或在桌宠「设置 → 连接与更新」切到 DSH 桥接模式后再使用 /work。',
+        { chatId }
+      );
+      return;
+    }
     const res = await agentTransport.send({
       channel: targetChannel,
       text: targetChannel === 'work'
@@ -6031,6 +6049,7 @@ const migrationWizard = createMigrationWizardController({
       endpoint: glm ? String(glm.endpoint || '') : '',
       model: glm ? String(glm.model || '') : '',
       hasKey: Boolean(glm && glm.apiKey),
+      addons: moduleManager.list(),
     };
   },
   onApply: async (payload) => {
@@ -6072,8 +6091,8 @@ const migrationWizard = createMigrationWizardController({
     }
     petPrefs.unifiedMigrationWizardDone = true;
     savePrefs();
-    const needsRestart = targetMode !== prevMode || credentialsChanged;
-    log('migration-wizard applied mode=' + targetMode + ' prev=' + prevMode + ' restart=' + needsRestart);
+    const needsRestart = targetMode !== prevMode || credentialsChanged || Boolean(p.addonsInstalled);
+    log('migration-wizard applied mode=' + targetMode + ' prev=' + prevMode + ' addonsInstalled=' + Boolean(p.addonsInstalled) + ' restart=' + needsRestart);
     if (needsRestart) {
       setTimeout(() => {
         try { restartPetApp('migration-wizard'); } catch { app.relaunch(); app.quit(); }

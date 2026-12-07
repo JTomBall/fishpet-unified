@@ -1,10 +1,10 @@
-# 大肥鱼桌宠 · 统合版（Unified v1.1）
+# 大肥鱼桌宠 · 统合版（Unified v1.2）
 
 整合原 **GLM 本地版** 与 **PUB 公共版** 的全新统一发布分支；今后不再单独更新旧 GLM 与 PUB 仓库，所有新功能与修复均在此仓库持续迭代。
 
-双击 `FishPet-Unified-Setup-1.1.exe`，在安装向导里选择你喜欢的模式与云端扩展功能，点「安装」即可开箱即用。
+双击 `FishPet-Unified-Setup-1.2.exe`，在安装向导里选择你喜欢的模式与云端扩展功能，点「安装」即可开箱即用。
 
-## 核心亮点（v1.1 · 2026-12-07）
+## 核心亮点（v1.2 · 2026-12-07）
 
 - **三模合一，安装选型 + 设置随时切换**：
   - **GLM 免费内置（默认推荐）**：沿用现有智谱 GLM 免费接口（`glm-4.5-flash` + 自动备用链 + `glm-4v-flash` 视觉），无需注册 Key 装完即聊；填写个人 Key 时自动优先使用个人密钥。
@@ -23,15 +23,27 @@
 
 ## 安装与老用户升级
 
-- **全新安装**：下载最新 Release 中的 `FishPet-Unified-Setup-1.1.exe` 双击安装，无需 Python / Node.js / FFmpeg。
+- **全新安装**：下载最新 Release 中的 `FishPet-Unified-Setup-1.2.exe` 双击安装，无需 Python / Node.js / FFmpeg。
 - **原 GLM 版 / 原 PUB 版老用户**：直接在现有桌宠的 **设置 → 检查更新 → 一键更新** 即可无缝迁移至统合版（自动保留你原有的 GLM 或 DSH/API 模式、提醒记录、语音与本地配置），之后统一接收本仓库的增量热更新。
 - **外部账号零预置**：除默认语音音源与 GLM 免费内置接口外，不预置任何 Telegram / Bark / MEGA / Apple 账号，均由你按需自行填写。
+
+## 公共免费 GLM 智能接口（供扩展与新组件调用）
+
+统合版将已实测可用的内置免费 GLM 接口（文本 `glm-4.5-flash` 自动降级链 + 视觉 `glm-4v-flash`；用户若填写个人智谱 Key 则优先使用个人 Key）封装为统一服务 `app/ai_service.js`，方便所有后续新功能与云端扩展一行调用：
+
+- **主进程 / 云端扩展**：`global.fishPetAi.complete({ prompt, systemPrompt })` / `completeJson(...)` / `vision({ imageBase64, prompt })`
+- **前端界面 / 面板**：`window.pet.aiComplete(...)` / `window.pet.aiCompleteJson(...)` / `window.pet.aiVision(...)` / `window.pet.aiStatus()`
+- **本机回环 HTTP（仅 `127.0.0.1`）**：`GET /api/ai/status`、`POST /api/ai/complete`、`POST /api/ai/vision`
 
 ## 素材与声明
 
 「大肥鱼」Live2D 模型、贴图和原角色形象版权归原作者及角色权利人所有，详见包内 `素材来源与授权说明.md`。
 
 ## 更新记录
+
+### 2026.12.07（v1.2）
+- 迁移向导新增**可选云端组件勾选安装**（向导内一站式完成模式确认 + 扩展模块下载校验）
+- 封装并暴露统一免费 GLM 智能服务 `ai_service.js`（支持主进程 `global.fishPetAi`、渲染进程 `window.pet.aiComplete/aiVision` 及本机回环 `POST /api/ai/complete` 与 `/api/ai/vision`，方便未来所有新组件直接调用）
 
 ### 2026.12.07（v1.1）
 - 新增老 GLM / PUB 用户迁移重启后的**首次启动模式选择向导**：支持一键继续沿用原模式或切换为 GLM 内置 / DSH 桥接 / 自定义 API，并醒目提醒随时可在「设置 → 连接与更新」自由切换

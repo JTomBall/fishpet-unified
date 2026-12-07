@@ -1,6 +1,6 @@
 'use strict';
 
-// Post-migration mode selection wizard for legacy GLM / PUB users upgraded to FishPet Unified.
+// Post-migration mode & cloud addon selection wizard for legacy GLM / PUB users upgraded to FishPet Unified.
 const path = require('path');
 
 function createMigrationWizardController({
@@ -61,13 +61,13 @@ function createMigrationWizardController({
     closedNotified = false;
     try {
       wizWin = new BrowserWindow({
-        width: 540,
-        height: 600,
+        width: 560,
+        height: 700,
         resizable: false,
         minimizable: false,
         maximizable: false,
         center: true,
-        title: '大肥鱼统合版 · 迁移模式向导',
+        title: '大肥鱼统合版 · 迁移模式与组件向导',
         backgroundColor: '#f5fbff',
         webPreferences: {
           preload: path.join(appDir, 'migration-wizard-preload.js'),

@@ -1,17 +1,7 @@
 /* ===========================================================================
- * 大肥鱼桌宠 —— 非官方个人实验分支
- * ---------------------------------------------------------------------------
- * 源码来源：https://github.com/ygc06/fishpet-release
- * 本分支修改者：JTomBall
- *
- * 声明：未获原作者明确授权，仅供小范围测试交流，请勿商用或二次分发。
- *       原作者如有异议，请通过仓库 issue 联系，将立即停止分发并配合处理。
- *
- * 素材：Live2D「大肥鱼」角色模型、贴图、原角色形象版权归角色原作者
- *       （神宫凉子 / 霓虹猫_NeonNeko 等），详见《素材来源与授权说明.md》。
- *       第三方组件（Electron / Live2D Cubism / PixiJS / ws 等）各自受其许可证约束。
+ * 大肥鱼桌宠 —— 统合版（Unified）
+ * 本地静态站 + 日历 API + 公共免费 GLM 智能接口（127.0.0.1 仅本机可访问）
  * =========================================================================== */
-// 极小的本地静态站 + 日历 API（给页面和其他本地应用用）。
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
@@ -25,14 +15,64 @@ const MIME = {
   '.css': 'text/css; charset=utf-8',
 };
 
-// Calendar API for other local apps (127.0.0.1 only):
+function readJsonBody(req, maxBytes = 4 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    let body = '';
+    let size = 0;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > maxBytes) {
+        reject(new Error('payload-too-large'));
+        req.destroy();
+        return;
+      }
+      body += chunk;
+    });
+    req.on('end', () => {
+      try { resolve(JSON.parse(body || '{}')); } catch { reject(new Error('invalid-json')); }
+    });
+    req.on('error', reject);
+  });
+}
+
+// Local Loopback API (127.0.0.1 only):
+//   GET  /api/ai/status
+//   POST /api/ai/complete   {"prompt":"...","messages":[...],"systemPrompt":"...","model":"...","maxTokens":512,"forceGlm":true}
+//   POST /api/ai/vision     {"imageBase64":"...","prompt":"..."}
 //   GET  /api/calendar/read?date=YYYY-MM-DD
 //   GET  /api/calendar/range?from=YYYY-MM-DD&to=YYYY-MM-DD
-//   POST /api/calendar/create  {"subject":"...","start":"YYYY-MM-DD HH:mm","end":"...","body":"...","reminderMinutes":15}
+//   POST /api/calendar/create {"subject":"...","start":"YYYY-MM-DD HH:mm","end":"...","body":"...","reminderMinutes":15}
 async function handleApi(req, res, url) {
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
   res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204);
+    res.end();
+    return;
+  }
   try {
+    if (url === '/api/ai/status' && req.method === 'GET') {
+      const aiService = require('./ai_service');
+      res.end(JSON.stringify(aiService.status()));
+      return;
+    }
+    if (url === '/api/ai/complete' && req.method === 'POST') {
+      const aiService = require('./ai_service');
+      const data = await readJsonBody(req);
+      const result = await aiService.complete(data);
+      res.end(JSON.stringify(result));
+      return;
+    }
+    if (url === '/api/ai/vision' && req.method === 'POST') {
+      const aiService = require('./ai_service');
+      const data = await readJsonBody(req, 12 * 1024 * 1024);
+      const result = await aiService.vision(data);
+      res.end(JSON.stringify(result));
+      return;
+    }
+
     const calendar = require('./calendar');
     const parsed = new URL(req.url || '/', 'http://127.0.0.1');
     if (url === '/api/calendar/read') {
@@ -54,29 +94,24 @@ async function handleApi(req, res, url) {
       return;
     }
     if (url === '/api/calendar/create' && req.method === 'POST') {
-      let body = '';
-      req.on('data', (chunk) => { body += chunk; });
-      req.on('end', async () => {
-        try {
-          const data = JSON.parse(body || '{}');
-          const result = await calendar.createEvent(
-            data.subject,
-            data.start,
-            data.end || '',
-            data.body || '',
-            data.reminderMinutes,
-          );
-          res.end(JSON.stringify(result));
-        } catch (error) {
-          res.end(JSON.stringify({ ok: false, error: (error && error.message) || 'bad-request' }));
-        }
-      });
+      const data = await readJsonBody(req);
+      const result = await calendar.createEvent(
+        data.subject,
+        data.start,
+        data.end || '',
+        data.body || '',
+        data.reminderMinutes,
+      );
+      res.end(JSON.stringify(result));
       return;
     }
     res.end(JSON.stringify({
       ok: false,
       error: 'unknown-api',
       endpoints: [
+        'GET /api/ai/status',
+        'POST /api/ai/complete {prompt,messages,systemPrompt,model,maxTokens,forceGlm}',
+        'POST /api/ai/vision {imageBase64,prompt}',
         'GET /api/calendar/read?date=YYYY-MM-DD',
         'GET /api/calendar/range?from=YYYY-MM-DD&to=YYYY-MM-DD',
         'POST /api/calendar/create {subject,start,end,body,reminderMinutes}',

@@ -1,3 +1,16 @@
+# 2026.12.07（v1.2 迁移向导支持勾选云端组件 + 暴露统一免费 GLM 智能接口）
+
+- **迁移向导新增「可选云端功能模块」勾选安装**：
+  - 老 GLM / PUB 用户迁移重启后的首次启动向导中，除了选择 **继续沿用当前模式** 或切换 **GLM 内置 / DSH 桥接 / 自定义 API** 外，现在可直接勾选需要补充安装的云端扩展组件（DSH 深度桥接插件 / Telegram & Bark 手机推送 / 硬件温度传感监控 / MEGA 云备份 & Apple 日历），已装组件自动保留不误删；
+  - 勾选后向导内实时拉取并校验 SHA-256，完成后自动重启生效，同时提醒随时可在「设置 → 连接与更新」与「设置 → 云端功能模块」自由调整。
+- **封装并暴露统一免费 GLM 智能接口（`ai_service.js`）**：
+  - 已实测验证内置免费 GLM 接口（`glm-4.5-flash` / `glm-4-flash-250414` / `glm-4-flash` 文本链 + `glm-4v-flash` 视觉模型）全部直通可用；
+  - 选择 GLM 模式时，聊天、视觉看屏、主动陪伴与情绪系统全部统一接入免费 GLM 智能服务（优先尊重用户个人智谱 Key，未填自动回落内置免费 Key），并优雅处理无 DSH 工作区时的 Telegram `/work` 提示；
+  - **统一对外暴露接口，方便后续所有新组件与云端扩展一键调用**：
+    - 主进程 / 扩展模块：`require('./ai_service')` 或 `global.fishPetAi`（提供 `complete` / `completeJson` / `vision` / `status`）
+    - 渲染进程 / UI：`window.pet.aiComplete` / `aiCompleteJson` / `aiVision` / `aiStatus`
+    - 本机回环 HTTP（仅 `127.0.0.1`）：`GET /api/ai/status`、`POST /api/ai/complete`、`POST /api/ai/vision`
+
 # 2026.12.07（v1.1 老用户迁移模式向导）
 
 - **新增「迁移后首次启动模式选择向导」**：
