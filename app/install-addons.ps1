@@ -13,14 +13,16 @@ if ($ids.Count -eq 0) {
 }
 
 $apiUrl = "https://api.github.com/repos/JTomBall/fishpet-unified/releases/latest"
-$mirrors = @("https://gh-proxy.org/", "https://gh-proxy.com/", "")
+$latestDlBase = "https://github.com/JTomBall/fishpet-unified/releases/latest/download"
+$apiMirrors = @("https://edgeone.gh-proxy.com/", "https://gh-proxy.org/", "https://gh-proxy.com/", "")
+$dlMirrors = @("https://edgeone.gh-proxy.com/", "https://gh-proxy.org/", "https://gh-proxy.com/", "https://ghfast.top/", "")
 
 $release = $null
-foreach ($m in $mirrors) {
+foreach ($m in $apiMirrors) {
     try {
         $u = $m + $apiUrl
         Write-Output "Fetching cloud module catalog from $u ..."
-        $release = Invoke-RestMethod -Uri $u -Headers @{ "User-Agent" = "FishPet-Unified-Installer" } -TimeoutSec 20
+        $release = Invoke-RestMethod -Uri $u -Headers @{ "User-Agent" = "FishPet-Unified-Installer" } -TimeoutSec 10
         if ($release -and $release.assets) { break }
     } catch {
         Write-Output "Catalog fetch failed ($m): $($_.Exception.Message)"
@@ -28,41 +30,51 @@ foreach ($m in $mirrors) {
 }
 
 if (-not $release -or -not $release.assets) {
-    Write-Output "Warning: Offline or GitHub unreachable. Skipping cloud addons (you can install them anytime in Settings -> Cloud Modules)."
-    exit 0
+    Write-Output "GitHub API unavailable or rate-limited; switching to Zero-API latest/download fallback..."
 }
 
 foreach ($id in $ids) {
     $assetName = "addon-$id.zip"
-    $asset = $release.assets | Where-Object { $_.name -ieq $assetName } | Select-Object -First 1
-    if (-not $asset) {
-        Write-Output "Addon asset not found in release: $assetName"
-        continue
+    $dlBaseUrl = "$latestDlBase/$assetName"
+    $shaBaseUrl = "$latestDlBase/$assetName.sha256"
+    $expectedSha = ""
+
+    if ($release -and $release.assets) {
+        $asset = $release.assets | Where-Object { $_.name -ieq $assetName } | Select-Object -First 1
+        if ($asset -and $asset.browser_download_url) {
+            $dlBaseUrl = $asset.browser_download_url
+            if ($asset.digest -and $asset.digest -match "sha256:([a-fA-F0-9]{64})") {
+                $expectedSha = $Matches[1].ToLower()
+            }
+            $shaAsset = $release.assets | Where-Object { $_.name -ieq "$assetName.sha256" } | Select-Object -First 1
+            if ($shaAsset -and $shaAsset.browser_download_url) {
+                $shaBaseUrl = $shaAsset.browser_download_url
+            }
+        }
     }
 
-    $expectedSha = ""
-    if ($asset.digest -and $asset.digest -match "sha256:([a-fA-F0-9]{64})") {
-        $expectedSha = $Matches[1].ToLower()
-    }
     if (-not $expectedSha) {
-        $shaAsset = $release.assets | Where-Object { $_.name -ieq "$assetName.sha256" } | Select-Object -First 1
-        if ($shaAsset) {
-            foreach ($m in $mirrors) {
-                try {
-                    $txt = (Invoke-WebRequest -Uri ($m + $shaAsset.browser_download_url) -UseBasicParsing -TimeoutSec 15).Content
-                    if ($txt -match "\b([a-fA-F0-9]{64})\b") { $expectedSha = $Matches[1].ToLower(); break }
-                } catch {}
-            }
+        foreach ($m in $dlMirrors) {
+            try {
+                $txt = (Invoke-WebRequest -Uri ($m + $shaBaseUrl) -UseBasicParsing -TimeoutSec 10).Content
+                if ($txt -match "\b([a-fA-F0-9]{64})\b") { $expectedSha = $Matches[1].ToLower(); break }
+            } catch {}
         }
     }
 
     $tmpZip = Join-Path $env:TEMP "fishpet-$assetName"
     $ok = $false
-    foreach ($m in $mirrors) {
+    foreach ($m in $dlMirrors) {
         try {
-            $dlUrl = $m + $asset.browser_download_url
-            Write-Output "Downloading $assetName ..."
-            Invoke-WebRequest -Uri $dlUrl -OutFile $tmpZip -UseBasicParsing -TimeoutSec 90
+            $dlUrl = $m + $dlBaseUrl
+            Write-Output "Downloading $assetName ($m)..."
+            Invoke-WebRequest -Uri $dlUrl -OutFile $tmpZip -UseBasicParsing -TimeoutSec 60
+            $hdr = [System.IO.File]::ReadAllBytes($tmpZip)
+            if ($hdr.Length -lt 4 -or $hdr[0] -ne 0x50 -or $hdr[1] -ne 0x4B) {
+                Write-Output "Invalid zip header from $m, retrying next mirror..."
+                Remove-Item -Force $tmpZip -ErrorAction SilentlyContinue
+                continue
+            }
             if ($expectedSha) {
                 $actual = (Get-FileHash -Algorithm SHA256 $tmpZip).Hash.ToLower()
                 if ($actual -ne $expectedSha) {

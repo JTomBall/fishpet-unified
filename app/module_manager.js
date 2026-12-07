@@ -3,6 +3,8 @@
 // Unified Cloud Addon Manager
 // Downloads, verifies (SHA-256), installs, and uninstalls optional feature packs
 // hosted as GitHub Release assets on JTomBall/fishpet-unified.
+// Hardened for China GFW networks: prioritizes Tencent EdgeOne mirror + multi-mirror
+// fallback + Zero-API direct latest/download fallback (immune to GitHub API 403 rate limits).
 
 const crypto = require('crypto');
 const fs = require('fs');
@@ -12,7 +14,18 @@ const { spawn } = require('child_process');
 const { pipeline } = require('stream/promises');
 
 const RELEASE_API_URL = 'https://api.github.com/repos/JTomBall/fishpet-unified/releases/latest';
-const MIRROR_PREFIXES = ['https://gh-proxy.org/', 'https://gh-proxy.com/'];
+const LATEST_DOWNLOAD_BASE = 'https://github.com/JTomBall/fishpet-unified/releases/latest/download';
+const API_MIRROR_PREFIXES = [
+  'https://edgeone.gh-proxy.com/',
+  'https://gh-proxy.org/',
+  'https://gh-proxy.com/',
+];
+const DOWNLOAD_MIRROR_PREFIXES = [
+  'https://edgeone.gh-proxy.com/',
+  'https://gh-proxy.org/',
+  'https://gh-proxy.com/',
+  'https://ghfast.top/',
+];
 
 const ADDON_CATALOG = [
   {
@@ -69,31 +82,32 @@ function uniqueUrls(urls) {
   });
 }
 
-function withMirrors(url) {
+function withMirrors(url, { isApi = false } = {}) {
   const s = String(url || '').trim();
   if (!/^https:\/\/(?:api\.)?github\.com\//i.test(s)) return [s];
   if (process.env.FISH_PET_DOWNLOAD_MIRROR === '0') return [s];
-  return uniqueUrls([...MIRROR_PREFIXES.map((p) => p + s), s]);
+  const prefixes = isApi ? API_MIRROR_PREFIXES : DOWNLOAD_MIRROR_PREFIXES;
+  return uniqueUrls([...prefixes.map((p) => p + s), s]);
 }
 
-async function fetchWithTimeout(url, options = {}, timeoutMs = 20000) {
+async function fetchWithTimeout(fetchImpl, url, options = {}, timeoutMs = 10000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await fetch(url, { ...options, signal: controller.signal, redirect: 'follow' });
+    return await fetchImpl(url, { ...options, signal: controller.signal, redirect: 'follow' });
   } finally {
     clearTimeout(timer);
   }
 }
 
-async function fetchReleaseMetadata() {
-  const urls = withMirrors(RELEASE_API_URL);
+async function fetchReleaseMetadata(fetchImpl) {
+  const urls = withMirrors(RELEASE_API_URL, { isApi: true });
   let lastErr = 'release-feed-unavailable';
   for (const url of urls) {
     try {
-      const res = await fetchWithTimeout(url, {
+      const res = await fetchWithTimeout(fetchImpl, url, {
         headers: { 'User-Agent': 'FishPet-Unified-ModuleManager', Accept: 'application/vnd.github+json' },
-      }, 20000);
+      }, 10000);
       if (!res.ok) { lastErr = `http-${res.status}`; continue; }
       const json = await res.json();
       if (json && Array.isArray(json.assets)) return { ok: true, release: json };
@@ -116,6 +130,18 @@ function parseSha256(text) {
   return m ? m[0].toLowerCase() : '';
 }
 
+function isZipFile(filePath) {
+  try {
+    const fd = fs.openSync(filePath, 'r');
+    const hdr = Buffer.alloc(2);
+    const n = fs.readSync(fd, hdr, 0, 2, 0);
+    fs.closeSync(fd);
+    return n === 2 && hdr[0] === 0x50 && hdr[1] === 0x4b;
+  } catch {
+    return false;
+  }
+}
+
 async function expandZipToDir(zipPath, destDir) {
   const ps = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   const esc = (v) => String(v).replace(/'/g, "''");
@@ -129,7 +155,7 @@ async function expandZipToDir(zipPath, destDir) {
   });
 }
 
-function createModuleManager({ rootDir, log = () => {} }) {
+function createModuleManager({ rootDir, log = () => {}, fetchImpl = globalThis.fetch }) {
   const root = path.resolve(rootDir);
   const busy = new Set();
 
@@ -157,45 +183,59 @@ function createModuleManager({ rootDir, log = () => {} }) {
     const tmpZip = path.join(os.tmpdir(), `fishpet-addon-${id}-${Date.now()}.zip`);
     try {
       log(`addon install start id=${id}`);
-      const feed = await fetchReleaseMetadata();
-      if (!feed.ok) return { ok: false, error: feed.error || 'feed-failed' };
-      const assets = feed.release.assets || [];
-      const asset = assets.find((a) => String(a.name || '').toLowerCase() === addon.assetName.toLowerCase());
-      if (!asset || !asset.browser_download_url) {
-        return { ok: false, error: 'addon-asset-not-found' };
+      let downloadUrl = `${LATEST_DOWNLOAD_BASE}/${addon.assetName}`;
+      let shaUrl = `${LATEST_DOWNLOAD_BASE}/${addon.assetName}.sha256`;
+      let expectedSha = '';
+      let sourceMode = 'zero-api-fallback';
+
+      const feed = await fetchReleaseMetadata(fetchImpl);
+      if (feed.ok) {
+        const assets = feed.release.assets || [];
+        const asset = assets.find((a) => String(a.name || '').toLowerCase() === addon.assetName.toLowerCase());
+        if (asset && asset.browser_download_url) {
+          downloadUrl = String(asset.browser_download_url);
+          sourceMode = 'release-api';
+          if (asset.digest && /^sha256:/i.test(String(asset.digest))) {
+            expectedSha = parseSha256(String(asset.digest).replace(/^sha256:/i, ''));
+          }
+          const shaAsset = assets.find((a) => String(a.name || '').toLowerCase() === (addon.assetName + '.sha256').toLowerCase());
+          if (shaAsset && shaAsset.browser_download_url) {
+            shaUrl = String(shaAsset.browser_download_url);
+          }
+        }
+      } else {
+        log(`addon metadata api unavailable (${feed.error}), using zero-api latest/download fallback`);
       }
 
-      // Resolve expected SHA-256 from asset digest or .sha256 sidecar
-      let expectedSha = '';
-      if (asset.digest && /^sha256:/i.test(String(asset.digest))) {
-        expectedSha = parseSha256(String(asset.digest).replace(/^sha256:/i, ''));
-      }
-      if (!expectedSha) {
-        const shaAsset = assets.find((a) => String(a.name || '').toLowerCase() === (addon.assetName + '.sha256').toLowerCase());
-        if (shaAsset && shaAsset.browser_download_url) {
-          for (const u of withMirrors(shaAsset.browser_download_url)) {
-            try {
-              const r = await fetchWithTimeout(u, { headers: { 'User-Agent': 'FishPet-Unified-ModuleManager' } }, 15000);
-              if (r.ok) {
-                expectedSha = parseSha256(await r.text());
-                if (expectedSha) break;
-              }
-            } catch {}
-          }
+      if (!expectedSha && shaUrl) {
+        for (const u of withMirrors(shaUrl, { isApi: false })) {
+          try {
+            const r = await fetchWithTimeout(fetchImpl, u, { headers: { 'User-Agent': 'FishPet-Unified-ModuleManager' } }, 10000);
+            if (r.ok) {
+              expectedSha = parseSha256(await r.text());
+              if (expectedSha) break;
+            }
+          } catch {}
         }
       }
 
       let downloaded = false;
       let lastErr = 'download-failed';
-      for (const u of withMirrors(asset.browser_download_url)) {
+      let usedUrl = '';
+      for (const u of withMirrors(downloadUrl, { isApi: false })) {
         try {
-          const res = await fetchWithTimeout(u, { headers: { 'User-Agent': 'FishPet-Unified-ModuleManager' } }, 120000);
+          const res = await fetchWithTimeout(fetchImpl, u, { headers: { 'User-Agent': 'FishPet-Unified-ModuleManager' } }, 90000);
           if (!res.ok || !res.body) { lastErr = `http-${res.status}`; continue; }
           const ws = fs.createWriteStream(tmpZip);
           for await (const chunk of res.body) {
             if (!ws.write(chunk)) await new Promise((r) => ws.once('drain', r));
           }
           await new Promise((r, j) => ws.end((e) => (e ? j(e) : r())));
+          if (!isZipFile(tmpZip)) {
+            lastErr = 'invalid-zip-header';
+            try { fs.unlinkSync(tmpZip); } catch {}
+            continue;
+          }
           if (expectedSha) {
             const actualSha = await sha256File(tmpZip);
             if (actualSha !== expectedSha) {
@@ -205,6 +245,7 @@ function createModuleManager({ rootDir, log = () => {} }) {
             }
           }
           downloaded = true;
+          usedUrl = u;
           break;
         } catch (err) {
           lastErr = (err && err.message) || 'download-error';
@@ -215,8 +256,8 @@ function createModuleManager({ rootDir, log = () => {} }) {
 
       const extracted = await expandZipToDir(tmpZip, root);
       if (!extracted) return { ok: false, error: 'extract-failed' };
-      log(`addon install ok id=${id}`);
-      return { ok: true, id, installed: isInstalled(addon), needsRestart: true, addons: list() };
+      log(`addon install ok id=${id} mode=${sourceMode} url=${usedUrl}`);
+      return { ok: true, id, sourceMode, installed: isInstalled(addon), needsRestart: true, addons: list() };
     } finally {
       busy.delete(id);
       try { if (fs.existsSync(tmpZip)) fs.unlinkSync(tmpZip); } catch {}

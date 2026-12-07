@@ -25,10 +25,24 @@ const { spawn, execFileSync } = require('node:child_process');
 
 const RELEASE_API_URL =
   'https://api.github.com/repos/JTomBall/fishpet-unified/releases/latest';
-const MIRROR_PREFIX = 'https://gh-proxy.org/';
-const MIRROR_PREFIXES = ['https://gh-proxy.org/', 'https://gh-proxy.com/'];
+const RAW_MANIFEST_URL =
+  'https://raw.githubusercontent.com/JTomBall/fishpet-unified/main/release-manifest.json';
+const REPO_DOWNLOAD_BASE =
+  'https://github.com/JTomBall/fishpet-unified/releases/download';
+const MIRROR_PREFIX = 'https://edgeone.gh-proxy.com/';
+const API_MIRROR_PREFIXES = [
+  'https://edgeone.gh-proxy.com/',
+  'https://gh-proxy.org/',
+  'https://gh-proxy.com/',
+];
+const MIRROR_PREFIXES = [
+  'https://edgeone.gh-proxy.com/',
+  'https://gh-proxy.org/',
+  'https://gh-proxy.com/',
+  'https://ghfast.top/',
+];
 const RELEASE_CACHE_MS = 10 * 60 * 1000;
-const METADATA_TIMEOUT_MS = 20 * 1000;
+const METADATA_TIMEOUT_MS = 10 * 1000;
 const DOWNLOAD_TIMEOUT_MS = 20 * 60 * 1000;
 
 function normalizeVersion(value) {
@@ -86,8 +100,13 @@ function selectChecksumAsset(assets, installerAsset) {
 
 function mirrorUrls(url) {
   const value = String(url || '');
-  if (!/^https:\/\/(?:api\.)?github\.com\//i.test(value)) return [];
-  return MIRROR_PREFIXES.map((prefix) => prefix + value);
+  if (/^https:\/\/api\.github\.com\//i.test(value)) {
+    return API_MIRROR_PREFIXES.map((prefix) => prefix + value);
+  }
+  if (/^https:\/\/(?:github\.com|raw\.githubusercontent\.com)\//i.test(value)) {
+    return MIRROR_PREFIXES.map((prefix) => prefix + value);
+  }
+  return [];
 }
 
 function mirrorUrl(url) {
@@ -175,6 +194,43 @@ async function fetchText(fetchImpl, urls, options = {}, timeoutMs = METADATA_TIM
 
 let cachedRelease = null;
 
+async function readManifestFallback(fetchImpl) {
+  const urls = responseUrls(RAW_MANIFEST_URL);
+  const res = await fetchText(fetchImpl, urls, {
+    headers: { 'User-Agent': 'FishPet-Desktop-Updater', Accept: 'application/json' },
+  }, METADATA_TIMEOUT_MS);
+  if (!res.ok) return { ok: false, error: res.error };
+  let manifest;
+  try {
+    manifest = JSON.parse(res.text);
+  } catch {
+    return { ok: false, error: 'bad-manifest-json' };
+  }
+  const ver = normalizeVersion(manifest?.desktop?.version || '');
+  if (!ver) return { ok: false, error: 'manifest-missing-version' };
+  const tag = 'v' + ver;
+  const patchName = `fishpet-app-${ver}.zip`;
+  const exeName = String(manifest?.installer?.name || `FishPet-Unified-Setup-${ver}.exe`);
+  const base = `${REPO_DOWNLOAD_BASE}/${tag}`;
+  return {
+    ok: true,
+    source: res.url,
+    release: {
+      tag_name: tag,
+      name: `大肥鱼桌宠 · 统合版 Unified ${tag}`,
+      html_url: `https://github.com/JTomBall/fishpet-unified/releases/tag/${tag}`,
+      published_at: String(manifest?.releaseDate || ''),
+      body: '',
+      assets: [
+        { name: patchName, browser_download_url: `${base}/${patchName}` },
+        { name: `${patchName}.sha256`, browser_download_url: `${base}/${patchName}.sha256` },
+        { name: exeName, browser_download_url: `${base}/${exeName}` },
+        { name: `${exeName}.sha256`, browser_download_url: `${base}/${exeName}.sha256` },
+      ],
+    },
+  };
+}
+
 async function readRelease(fetchImpl, force = false) {
   if (
     !force
@@ -189,18 +245,23 @@ async function readRelease(fetchImpl, force = false) {
       'User-Agent': 'FishPet-Desktop-Updater',
     },
   });
-  if (!result.ok) {
-    return { ok: false, error: result.error };
+  if (result.ok) {
+    try {
+      const release = JSON.parse(result.text);
+      if (release && (release.tag_name || release.name) && Array.isArray(release.assets)) {
+        const value = { ok: true, release, source: result.url };
+        cachedRelease = { fetchedAt: Date.now(), value };
+        return value;
+      }
+    } catch {}
   }
-  let release;
-  try {
-    release = JSON.parse(result.text);
-  } catch {
-    return { ok: false, error: 'bad-update-json' };
+  // Zero-API fallback via raw release-manifest.json (immune to GitHub 60/hr anonymous API rate-limit)
+  const fallback = await readManifestFallback(fetchImpl);
+  if (fallback.ok) {
+    cachedRelease = { fetchedAt: Date.now(), value: fallback };
+    return fallback;
   }
-  const value = { ok: true, release, source: result.url };
-  cachedRelease = { fetchedAt: Date.now(), value };
-  return value;
+  return { ok: false, error: (result && result.error) || fallback.error || 'update-feed-unavailable' };
 }
 
 async function checkForUpdate(options = {}) {
