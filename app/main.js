@@ -46,7 +46,7 @@ const { createMigrationWizardController } = require('./migration_wizard');
 const { createAgentState, reduceAgentState } = require('./agent_state');
 const { createActivityMonitor } = require('./activity_monitor');
 const { createVoiceTts } = require('./voice_tts');
-const { createReminderCenter, parseReminderText, formatHm, formatReminderWhen, reminderQueryReply } = require('./reminder_center');
+const { createReminderCenter, parseReminderText, formatHm, formatReminderWhen, reminderQueryReply, matchReminderAckReply, buildRecentReminderContext } = require('./reminder_center');
 const { createUpdater } = require('./updater');
 const weather = require('./weather');
 const vision = require('./vision');
@@ -3258,7 +3258,7 @@ ipcMain.handle('pet:name-get', () => ({ ok: true, name: getPetName(), isCustom: 
 ipcMain.handle('pet:name-set', (_e, raw) => applyPetName(raw));
 const VERSION_QUERY_PATTERN = /^(?!.*(?:windows|win1[01]|操作系统|系统版本|显卡|驱动|bios|主板|python|node\.?js|java|chrome|edge|浏览器|微信|qq|游戏|steam|手机|ios|android|安卓|deepseek|glm|模型|dsh)).*(?:版本号|什么版本|哪个版本|哪一?个?版本|几版本|当前版本|现在.*版本|你是(?:第)?几版|你现在(?:第)?几版|大肥鱼(?:现在)?(?:第)?几版|你是(?:什么|哪个)版|查一?下?版本|看看版本|(?:是不是|是否|有没有|你是|这是|现在是).{0,4}最新版|你.*version|\bversion\b)/i;
 function getPetVersionInfo() {
-  let raw = '1.7';
+  let raw = '1.8';
   try {
     const p = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
     if (p && p.version) raw = String(p.version).trim();
@@ -4179,9 +4179,35 @@ async function handlePetAgentSend(payload, sendOpts = {}) {
       (async () => { await handleCalendarAddIntent(rawText); })();
       return localAck();
     }
-    // 3. 简单确认词快速回应
+    // 3. 提醒回复自然确认（支持「谢谢 吃过叻」「吃过了」「好的」等，自动取消 5 分钟追催并同步上下文给 AI）
+    const autoAckedReminders = [];
+    payload._autoAckedReminders = autoAckedReminders;
+    try {
+      const pendingRems = reminderCenter.listPendingAck();
+      const ackMatch = matchReminderAckReply(trimmedText, pendingRems, getPetName());
+      if (ackMatch && ackMatch.matched && ackMatch.items.length) {
+        for (const it of ackMatch.items) {
+          reminderCenter.confirm(it.id);
+          reminderCenter.acknowledge(it.id);
+          autoAckedReminders.push(it);
+        }
+        log('reminder auto-acked via chat: ' + autoAckedReminders.map((x) => x.label).join(','));
+        // 若 AI/DSH 未连接，直接本地温馨回复，绝不让确认石沉大海
+        let aiReady = false;
+        try {
+          const st = await agentTransport.status();
+          aiReady = Boolean(st && st.connected);
+        } catch {}
+        if (!aiReady) {
+          const names = autoAckedReminders.map((x) => '「' + x.label + '」').join('、');
+          emitChatTurn('好哒～' + names + '已帮你确认啦，不会再催你咯！');
+          return localAck();
+        }
+        // AI 在线时放行给 AI 自然回应（下方会注入提醒上下文，避免 AI 失忆说“我没问过你”）
+      }
+    } catch {}
     const DISMISS_PATTERN = /^(知道了|收到|好的|好滴|嗯嗯|明白|了解)[。！!~～]?$/;
-    if (DISMISS_PATTERN.test(trimmedText)) {
+    if (!autoAckedReminders.length && DISMISS_PATTERN.test(trimmedText)) {
       try { reminderCenter.acknowledge(); } catch {}
       emitChatTurn(['嗯，记得哦～', '那我盯着你哦，别忘了。', '好～记得休息一下'][Math.floor(Math.random() * 3)]);
       return localAck();
@@ -4213,6 +4239,10 @@ async function handlePetAgentSend(payload, sendOpts = {}) {
 
         }
     const injected = [formatCurrentTimeTag()];
+    try {
+      const remCtx = buildRecentReminderContext(reminderCenter, payload._autoAckedReminders || []);
+      if (remCtx) injected.push(remCtx);
+    } catch {}
 
     // 5. 日程查询 → 注入对应日期范围给 DSH 自然回答
     if (!forceNormalChat && ((!forcedIntent && CALENDAR_READ_PATTERN.test(rawText)) || forcedIntent === 'calendar_read')) {
@@ -5682,6 +5712,19 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
   try {
     const st = await agentTransport.status();
     if (!st || !st.connected) {
+      try {
+        const pendingRems = reminderCenter.listPendingAck();
+        const ackMatch = matchReminderAckReply(trimmed, pendingRems, getPetName());
+        if (ackMatch && ackMatch.matched && ackMatch.items.length) {
+          for (const it of ackMatch.items) {
+            reminderCenter.confirm(it.id);
+            reminderCenter.acknowledge(it.id);
+          }
+          const names = ackMatch.items.map((x) => '「' + x.label + '」').join('、');
+          await notifier.sendTelegramMessage('好哒～' + names + '已帮你确认啦，不会再催你咯！', { chatId });
+          return;
+        }
+      } catch {}
       await notifier.sendTelegramMessage('家里电脑的聊天通道暂时没连上，不过 /status、/screen、/reminders、/restart 都可以正常用哦～', { chatId });
       return;
     }
@@ -5736,11 +5779,27 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
       );
       return;
     }
+    const tgAcked = [];
+    if (targetChannel === 'chat') {
+      try {
+        const pendingRems = reminderCenter.listPendingAck();
+        const ackMatch = matchReminderAckReply(trimmed, pendingRems, getPetName());
+        if (ackMatch && ackMatch.matched && ackMatch.items.length) {
+          for (const it of ackMatch.items) {
+            reminderCenter.confirm(it.id);
+            reminderCenter.acknowledge(it.id);
+            tgAcked.push(it);
+          }
+          log('reminder auto-acked via telegram chat: ' + tgAcked.map((x) => x.label).join(','));
+        }
+      } catch {}
+    }
+    const tgRemCtx = targetChannel === 'chat' ? buildRecentReminderContext(reminderCenter, tgAcked) : '';
     const res = await agentTransport.send({
       channel: targetChannel,
       text: targetChannel === 'work'
         ? trimmed
-        : `${timeTag}\n[主人正通过 iPhone Telegram 远程发来消息]\n${trimmed}`,
+        : `${timeTag}${tgRemCtx ? '\n' + tgRemCtx : ''}\n[主人正通过 iPhone Telegram 远程发来消息]\n${trimmed}`,
     });
     if (!res || res.ok === false) {
       clearTimeout(timer);
