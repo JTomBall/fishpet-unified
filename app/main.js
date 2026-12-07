@@ -577,6 +577,11 @@ const updater = createUpdater({
   installDir: ROOT,
   log,
   notify: (event) => {
+    try {
+      if (typeof migrationWizard !== 'undefined' && migrationWizard && typeof migrationWizard.sendUpdateEvent === 'function') {
+        migrationWizard.sendUpdateEvent(event);
+      }
+    } catch {}
     if (!win || win.isDestroyed()) return;
     try {
       win.webContents.send('pet:update-event', event);
@@ -3226,7 +3231,7 @@ ipcMain.handle('pet:name-get', () => ({ ok: true, name: getPetName(), isCustom: 
 ipcMain.handle('pet:name-set', (_e, raw) => applyPetName(raw));
 const VERSION_QUERY_PATTERN = /^(?!.*(?:windows|win1[01]|操作系统|系统版本|显卡|驱动|bios|主板|python|node\.?js|java|chrome|edge|浏览器|微信|qq|游戏|steam|手机|ios|android|安卓|deepseek|glm|模型|dsh)).*(?:版本号|什么版本|哪个版本|哪一?个?版本|几版本|当前版本|现在.*版本|你是(?:第)?几版|你现在(?:第)?几版|大肥鱼(?:现在)?(?:第)?几版|你是(?:什么|哪个)版|查一?下?版本|看看版本|(?:是不是|是否|有没有|你是|这是|现在是).{0,4}最新版|你.*version|\bversion\b)/i;
 function getPetVersionInfo() {
-  let raw = '1.5';
+  let raw = '1.6';
   try {
     const p = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
     if (p && p.version) raw = String(p.version).trim();
@@ -6295,14 +6300,40 @@ const migrationWizard = createMigrationWizardController({
     try { config = readJsonFile(AGENT_CONFIG_FILE) || {}; } catch {}
     const mode = resolveActiveChatMode(config);
     const glm = config.glm && typeof config.glm === 'object' ? config.glm : null;
+    const st = updater.state();
     return {
       origin: detectLegacyMigrationOrigin() || 'glm',
+      currentVersion: getPetVersionInfo().tag,
+      updateState: st,
       mode,
       endpoint: glm ? String(glm.endpoint || '') : '',
       model: glm ? String(glm.model || '') : '',
       hasKey: Boolean(glm && glm.apiKey),
       addons: moduleManager.list(),
     };
+  },
+  onCheckUpdate: async () => {
+    try {
+      const st = await updater.check(true);
+      return {
+        ok: true,
+        currentVersion: (st && st.currentVersion) || getPetVersionInfo().tag,
+        latestVersion: (st && st.latestVersion) || '',
+        latestTag: (st && st.latestTag) || '',
+        latestLabel: (st && st.latestLabel) || '',
+        hasUpdate: Boolean(st && st.hasUpdate),
+      };
+    } catch (err) {
+      return { ok: false, error: (err && err.message) || 'update-check-failed' };
+    }
+  },
+  onInstallUpdate: async () => {
+    try {
+      const st = await updater.install();
+      return { ok: true, state: st };
+    } catch (err) {
+      return { ok: false, error: (err && err.message) || 'update-install-failed' };
+    }
   },
   onApply: async (payload) => {
     const p = payload && typeof payload === 'object' ? payload : {};

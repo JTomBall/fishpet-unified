@@ -54,6 +54,41 @@
     color: var(--accent);
     margin-bottom: 5px;
   }
+  .update-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 9px 12px;
+    border-radius: 11px;
+    background: rgba(232, 246, 255, 0.92);
+    border: 1px solid rgba(44, 143, 181, 0.28);
+    font-size: 11.8px;
+    line-height: 1.45;
+    color: #1a526b;
+  }
+  .update-bar.has-update {
+    background: rgba(226, 247, 238, 0.95);
+    border-color: rgba(31, 122, 88, 0.42);
+    color: #155c42;
+  }
+  .update-bar.is-ok {
+    background: rgba(242, 250, 246, 0.9);
+    border-color: rgba(31, 122, 88, 0.22);
+    color: #24634c;
+  }
+  .update-bar-msg { flex: 1; min-width: 0; }
+  .btn-update-now {
+    flex: 0 0 auto;
+    border: none;
+    border-radius: 8px;
+    padding: 6px 12px;
+    font-size: 11.8px;
+    font-weight: 700;
+    cursor: pointer;
+    background: linear-gradient(135deg, #1f8a64, #176d4f);
+    color: #fff;
+  }
   .section-title {
     font-size: 12px;
     font-weight: 700;
@@ -181,6 +216,11 @@
       <p id="originDesc">原提醒、语音与个人数据已完整保留。请选择聊天内核并按需勾选云端功能模块：</p>
     </div>
 
+    <div class="update-bar" id="updateBar">
+      <div class="update-bar-msg" id="updateBarMsg">🔄 正在优先检查统合版仓库（JTomBall/fishpet-unified）有无更新版本…</div>
+      <button type="button" class="btn-update-now" id="updateNowBtn" hidden>立即更新</button>
+    </div>
+
     <div class="section-title">第一步：选择聊天内核（默认保持当前模式）</div>
     <div class="cards" id="modeCards">
       <label class="mode-card" data-mode="glm">
@@ -249,6 +289,9 @@
   const keepBtn = document.getElementById('keepBtn');
   const applyBtn = document.getElementById('applyBtn');
   const addonsBox = document.getElementById('addonsBox');
+  const updateBar = document.getElementById('updateBar');
+  const updateBarMsg = document.getElementById('updateBarMsg');
+  const updateNowBtn = document.getElementById('updateNowBtn');
   const glmKeyInput = document.getElementById('glmKeyInput');
   const apiEndpointInput = document.getElementById('apiEndpointInput');
   const apiKeyInput = document.getElementById('apiKeyInput');
@@ -383,6 +426,76 @@
   } catch (e) {}
   renderAddons();
   updateUI();
+
+  // 向导打开后第一步：优先检查统合版仓库有无更新版本，有新版引导先一键热更再继续配置
+  (async function checkLatestFirst() {
+    if (!window.migrationWizard || typeof window.migrationWizard.checkUpdate !== 'function') {
+      if (updateBar) updateBar.hidden = true;
+      return;
+    }
+    try {
+      const res = await window.migrationWizard.checkUpdate();
+      if (res && res.ok && res.hasUpdate) {
+        const latestVer = res.latestVersion || res.latestTag || '最新版';
+        const curVer = res.currentVersion || '';
+        updateBar.className = 'update-bar has-update';
+        updateBarMsg.textContent = `✨ 检测到统合版仓库有更新版本 v${latestVer}${curVer ? `（当前 v${curVer}）` : ''}！建议先一键热更到最新版，重启后会自动回到本向导继续配置。`;
+        updateNowBtn.textContent = `🚀 立即更新到 v${latestVer}`;
+        updateNowBtn.hidden = false;
+      } else if (res && res.ok) {
+        const curVer = res.currentVersion ? `（v${res.currentVersion}）` : '';
+        updateBar.className = 'update-bar is-ok';
+        updateBarMsg.textContent = `✅ 已联网核对统合版仓库，当前已是最新版本${curVer}。`;
+        updateNowBtn.hidden = true;
+      } else {
+        updateBarMsg.textContent = 'ℹ️ 暂未连上更新源（不影响继续配置，联网后可在设置里随时检查更新）。';
+        updateNowBtn.hidden = true;
+      }
+    } catch {
+      updateBarMsg.textContent = 'ℹ️ 暂未连上更新源（不影响继续配置，联网后可在设置里随时检查更新）。';
+      updateNowBtn.hidden = true;
+    }
+  })();
+
+  if (window.migrationWizard && typeof window.migrationWizard.onUpdateEvent === 'function') {
+    window.migrationWizard.onUpdateEvent((ev) => {
+      if (!ev || !updateBarMsg) return;
+      if (ev.kind === 'downloading') {
+        const pct = Number.isFinite(Number(ev.percent)) ? ` ${ev.percent}%` : '';
+        updateBarMsg.textContent = `⬇️ 正在下载统合版最新增量补丁${pct}…`;
+      } else if (ev.kind === 'preparing' || ev.kind === 'ready' || ev.kind === 'restarting') {
+        updateBarMsg.textContent = '✅ 新版补丁已校验就绪，正在重启升级（重启后自动继续本向导）…';
+      } else if (ev.kind === 'error') {
+        updateBarMsg.textContent = '⚠️ 更新下载失败：' + (ev.message || ev.error || '网络异常') + '，可重试或直接继续下方配置。';
+        updateNowBtn.disabled = false;
+        keepBtn.disabled = false;
+        applyBtn.disabled = false;
+      }
+    });
+  }
+
+  if (updateNowBtn) {
+    updateNowBtn.addEventListener('click', async () => {
+      updateNowBtn.disabled = true;
+      keepBtn.disabled = true;
+      applyBtn.disabled = true;
+      updateBarMsg.textContent = '⬇️ 正在拉取统合版最新补丁并校验 SHA-256…';
+      try {
+        const r = await window.migrationWizard.installUpdate();
+        if (!r || r.ok === false) {
+          updateBarMsg.textContent = '⚠️ 更新失败：' + ((r && r.error) || '网络异常') + '，可直接继续下方配置。';
+          updateNowBtn.disabled = false;
+          keepBtn.disabled = false;
+          applyBtn.disabled = false;
+        }
+      } catch (err) {
+        updateBarMsg.textContent = '⚠️ 更新失败：' + ((err && err.message) || '网络异常') + '，可直接继续下方配置。';
+        updateNowBtn.disabled = false;
+        keepBtn.disabled = false;
+        applyBtn.disabled = false;
+      }
+    });
+  }
 
   keepBtn.addEventListener('click', async () => {
     keepBtn.disabled = true;
