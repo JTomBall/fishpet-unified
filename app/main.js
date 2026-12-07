@@ -53,6 +53,27 @@ const vision = require('./vision');
 const calendar = require('./calendar');
 const { createChatArchiveManager } = require('./chat_archive');
 const hwmon = require('./hwmon');
+const { createHwConfigStore } = require('./hw_config');
+function ensureRunAsAdminCompat() {
+  if (process.platform !== 'win32') return;
+  if (process.env.FISHPET_NO_RUNASADMIN === '1' || process.env.FISHPET_DRYRUN === '1') return;
+  const exe = String(process.execPath || '');
+  if (!/electron\.exe$/i.test(exe)) return;
+  try {
+    const { execFile } = require('child_process');
+    execFile('reg.exe', [
+      'add',
+      'HKCU\\Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers',
+      '/v', exe,
+      '/t', 'REG_SZ',
+      '/d', '~ RUNASADMIN',
+      '/f',
+    ], { windowsHide: true, timeout: 4000 }, () => {});
+  } catch {}
+}
+ensureRunAsAdminCompat();
+let createUacWatcher = null;
+try { ({ createUacWatcher } = require('./uac_watcher')); } catch { createUacWatcher = null; }
 
 // Optional Cloud Addon safe loaders (installed on demand via 设置 -> 云端功能模块)
 function tryRequire(modPath) {
@@ -124,21 +145,7 @@ const createDshTrayController = _dshTrayMod
       restoreAndStop: () => {},
     });
 
-// Private-branch-only modules (not shipped in Unified)
-const createPriceWatch = () => ({
-  start: () => {}, stop: () => {}, getSnapshot: () => ({ items: [] }),
-  addItem: async () => ({ ok: false }), removeItem: () => ({ ok: false }),
-  clearAll: () => ({ ok: true }), checkOne: async () => ({ ok: false }),
-  refreshAll: async () => ({ ok: false }), saveConfig: () => ({ ok: false }),
-  formatBriefText: () => '', formatItemSummary: () => '',
-});
-const parsePriceWatchChatIntent = () => null;
-const createMarketWatchService = () => ({
-  start: () => {}, getSnapshot: () => ({ enabled: false, symbols: [] }),
-  refreshAll: async () => ({ ok: false }), saveConfig: () => ({ ok: false }),
-  verifySymbol: async () => ({ ok: false }), muteSymbolToday: () => ({ ok: false }),
-  formatBriefText: () => '',
-});
+const { createMarketWatchService } = require('./market_watch');
 
 const INSTALL_ROOT_NAME = path.basename(path.resolve(__dirname, '..'));
 if (process.env.PET_USER_DATA) {
@@ -2019,6 +2026,26 @@ ipcMain.handle('pet:hwmon', async () => {
   }
 });
 
+const hwConfigStore = createHwConfigStore({
+  filePath: path.join(app.getPath('userData'), 'hw-alert-config.json'),
+  defaults: { cpuTempAlertC: 99 },
+});
+
+ipcMain.handle('pet:hw-config-get', () => ({ ok: true, config: hwConfigStore.get() }));
+ipcMain.handle('pet:hw-config-set', async (_event, patch) => {
+  const next = hwConfigStore.update(patch);
+  if (!next.autoFanBoostEnabled && typeof thermalFanBoostActive !== 'undefined' && thermalFanBoostActive) {
+    try {
+      const restore = await setAllFansPercent(50, Object.keys(thermalSavedFanSpeeds).length ? thermalSavedFanSpeeds : null);
+      thermalFanBoostActive = false;
+      thermalSavedFanSpeeds = {};
+      log('thermal fan restore (disabled by user): ' + (restore.applied.join(', ') || 'none'));
+    } catch {}
+  }
+  return { ok: true, config: next };
+});
+ipcMain.handle('pet:hw-config-reset', () => ({ ok: true, config: hwConfigStore.reset() }));
+
 // 「今日」分页：天气 / 日程 / 计时 / 提醒。天气与日历带 10 分钟缓存，
 // 首次调用立即返回（可能还是空），后台刷新后由界面轮询取到。
 const TODAY_TTL_MS = 10 * 60 * 1000;          // 天气 / 日程有效期
@@ -3231,7 +3258,7 @@ ipcMain.handle('pet:name-get', () => ({ ok: true, name: getPetName(), isCustom: 
 ipcMain.handle('pet:name-set', (_e, raw) => applyPetName(raw));
 const VERSION_QUERY_PATTERN = /^(?!.*(?:windows|win1[01]|操作系统|系统版本|显卡|驱动|bios|主板|python|node\.?js|java|chrome|edge|浏览器|微信|qq|游戏|steam|手机|ios|android|安卓|deepseek|glm|模型|dsh)).*(?:版本号|什么版本|哪个版本|哪一?个?版本|几版本|当前版本|现在.*版本|你是(?:第)?几版|你现在(?:第)?几版|大肥鱼(?:现在)?(?:第)?几版|你是(?:什么|哪个)版|查一?下?版本|看看版本|(?:是不是|是否|有没有|你是|这是|现在是).{0,4}最新版|你.*version|\bversion\b)/i;
 function getPetVersionInfo() {
-  let raw = '1.6';
+  let raw = '1.7';
   try {
     const p = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
     if (p && p.version) raw = String(p.version).trim();
@@ -3307,63 +3334,67 @@ function startHwAlerts() {
     try {
       const hw = await hwmon.readSnapshot();
       if (!hw || hw.ok !== true) return;
+      const cfg = hwConfigStore.get();
       const now = Date.now();
       const cpu = Number(hw.cpuLoad);
       const memRatio = Number(hw.memUsedGB) / Math.max(1, Number(hw.memTotalGB));
+      const memPct = Number.isFinite(memRatio) ? memRatio * 100 : NaN;
       const cpuTemp = Number(hw.maxTemp);
       const gpuTemp = Number(hw.gpuTemp);
 
       if (thermalFanBoostActive) {
-        const cpuSafe = !Number.isFinite(cpuTemp) || cpuTemp <= 86;
-        const gpuSafe = !Number.isFinite(gpuTemp) || gpuTemp <= 68;
-        if (cpuSafe && gpuSafe) {
+        const cpuSafe = !Number.isFinite(cpuTemp) || cpuTemp <= cfg.autoFanCpuRestoreC;
+        const gpuSafe = !Number.isFinite(gpuTemp) || gpuTemp <= cfg.autoFanGpuRestoreC;
+        if (!cfg.autoFanBoostEnabled || (cpuSafe && gpuSafe)) {
           const restore = await setAllFansPercent(50, Object.keys(thermalSavedFanSpeeds).length ? thermalSavedFanSpeeds : null);
           thermalFanBoostActive = false;
           thermalSavedFanSpeeds = {};
-          // 恢复也静默：只写日志，不弹通知、不发聊天，避免打扰。
           log('thermal fan restore (silent): ' + (restore.applied.join(', ') || 'none'));
         }
       }
 
-      // 90°C 以上自动拉满风扇，但静默处理：只写日志，不弹窗、不发聊天、不推送。
-      // 真正的高温警报只在 CPU ≥ 99°C 或 GPU ≥ 85°C 时发出。
-      const isCpuWarm = Number.isFinite(cpuTemp) && cpuTemp >= 90;
-      const isCpuHot = Number.isFinite(cpuTemp) && cpuTemp >= 99;
-      const isGpuHot = Number.isFinite(gpuTemp) && gpuTemp >= 85;
-      if (isCpuWarm || isGpuHot) {
+      const isCpuBoost = cfg.autoFanBoostEnabled && Number.isFinite(cpuTemp) && cpuTemp >= cfg.autoFanCpuTriggerC;
+      const isGpuBoost = cfg.autoFanBoostEnabled && Number.isFinite(gpuTemp) && gpuTemp >= cfg.autoFanGpuTriggerC;
+      if (isCpuBoost || isGpuBoost) {
         if (!thermalFanBoostActive) {
-          const boost = await setAllFansPercent(100);
+          const boost = await setAllFansPercent(cfg.autoFanTargetPct);
           if (boost.ok) {
             thermalFanBoostActive = true;
             thermalSavedFanSpeeds = boost.saved;
-            log('thermal fan auto-100% (silent): cpu=' + cpuTemp + 'C gpu=' + gpuTemp + 'C ' + boost.applied.join(', '));
+            log('thermal fan auto-' + cfg.autoFanTargetPct + '% (silent): cpu=' + cpuTemp + 'C gpu=' + gpuTemp + 'C ' + boost.applied.join(', '));
           }
         }
-        if (!(isCpuHot || isGpuHot)) return;
-        if (now - hwAlertLastAt >= 10 * 60 * 1000) {
-          hwAlertLastAt = now;
-          const msg = isCpuHot
-            ? ('警报！CPU 温度飙到 ' + Math.round(cpuTemp) + '°C 了，快看看散热或风扇！')
-            : ('警报！显卡温度飙到 ' + Math.round(gpuTemp) + '°C 了，注意一下机箱散热哦。');
-          emitChatTurn(msg);
-          pushMobileNotification({ event: 'hardwareAlert', title: '大肥鱼 · 高温警报（已满转散热）', body: msg, priority: 'urgent' });
-          showWindowsSystemNotification('大肥鱼 · 高温警报', msg);
-          log('hw alert: temp cpu=' + cpuTemp + 'C gpu=' + gpuTemp + 'C');
-        }
-        return;
       }
 
+      if (!cfg.alertsEnabled) return;
       if (now - hwAlertLastAt < 10 * 60 * 1000) return;
-      if (Number.isFinite(cpu) && cpu >= 95) {
+
+      const isCpuHot = Number.isFinite(cpuTemp) && cpuTemp >= cfg.cpuTempAlertC;
+      const isGpuHot = Number.isFinite(gpuTemp) && gpuTemp >= cfg.gpuTempAlertC;
+      if (isCpuHot || isGpuHot) {
         hwAlertLastAt = now;
-        const msg = '警报！CPU 已经 ' + cpu + '% 了，你是不是开太多了？';
+        const msg = isCpuHot
+          ? ('警报！CPU 温度飙到 ' + Math.round(cpuTemp) + '°C 了（阈值 ' + cfg.cpuTempAlertC + '°C），快看看散热或风扇！')
+          : ('警报！显卡温度飙到 ' + Math.round(gpuTemp) + '°C 了（阈值 ' + cfg.gpuTempAlertC + '°C），注意一下机箱散热哦。');
+        emitChatTurn(msg);
+        pushMobileNotification({
+          event: 'hardwareAlert',
+          title: thermalFanBoostActive ? '大肥鱼 · 高温警报（已自动提速散热）' : '大肥鱼 · 高温警报',
+          body: msg,
+          priority: 'urgent',
+        });
+        showWindowsSystemNotification('大肥鱼 · 高温警报', msg);
+        log('hw alert: temp cpu=' + cpuTemp + 'C gpu=' + gpuTemp + 'C');
+      } else if (Number.isFinite(cpu) && cpu >= cfg.cpuLoadAlertPct) {
+        hwAlertLastAt = now;
+        const msg = '警报！CPU 已经 ' + cpu + '% 了（阈值 ' + cfg.cpuLoadAlertPct + '%），你是不是开太多了？';
         emitChatTurn(msg);
         pushMobileNotification({ event: 'hardwareAlert', title: '大肥鱼 · CPU 过载警报', body: msg, priority: 'urgent' });
         showWindowsSystemNotification('大肥鱼 · CPU 过载警报', msg);
         log('hw alert: cpu ' + cpu + '%');
-      } else if (Number.isFinite(memRatio) && memRatio >= 0.92) {
+      } else if (Number.isFinite(memPct) && memPct >= cfg.memAlertPct) {
         hwAlertLastAt = now;
-        const msg = '警报！内存快满了，' + hw.memUsedGB + '/' + hw.memTotalGB + ' GB 了。';
+        const msg = '警报！内存快满了，' + hw.memUsedGB + '/' + hw.memTotalGB + ' GB（阈值 ' + cfg.memAlertPct + '%）。';
         emitChatTurn(msg);
         pushMobileNotification({ event: 'hardwareAlert', title: '大肥鱼 · 内存爆满警报', body: msg, priority: 'urgent' });
         showWindowsSystemNotification('大肥鱼 · 内存爆满警报', msg);
@@ -3373,7 +3404,7 @@ function startHwAlerts() {
       /* silent */
     }
   }, 30 * 1000);
-  log('hardware alerts + thermal auto-100% fan guard started');
+  log('hardware alerts + configurable thermal fan guard started');
 }
 
 // Absolute-time reminder: "23点38分提醒我" / "明天下午3点提醒我喝水" → self-scheduled.
@@ -4126,67 +4157,6 @@ async function handlePetAgentSend(payload, sendOpts = {}) {
         return localAck();
       }
     }
-    const pwIntent = parsePriceWatchChatIntent(trimmedText);
-    if (pwIntent) {
-      if (pwIntent.action === 'list') {
-        emitChatTurn('🛍 当前海外商品盯梢列表：\n' + priceWatch.formatBriefText());
-        return localAck();
-      }
-      if (pwIntent.action === 'clear_all') {
-        const r = priceWatch.clearAll();
-        emitChatTurn(r.count > 0 ? ('好哒，已经帮你清空全部 ' + r.count + ' 个商品盯梢啦～') : '当前本来就没有在盯梢的商品哦～');
-        return localAck();
-      }
-      if (pwIntent.action === 'remove') {
-        const r = priceWatch.removeItem(pwIntent.query);
-        if (r.ok) {
-          emitChatTurn('好哒，已停止盯梢「' + (r.removed.title || r.removed.url) + '」～');
-        } else if (r.needChoice) {
-          const snapItems = priceWatch.getSnapshot().items;
-          const opts = snapItems.slice(0, 8).map((it) => ({
-            action: 'pw_remove_one',
-            label: '停止盯梢：' + priceWatch.formatItemSummary(it),
-            payload: { id: it.id },
-            matchRe: it.siteLabel ? new RegExp(String(it.siteLabel).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i') : null,
-          }));
-          opts.push({ action: 'pw_clear_all', label: '全部清空盯梢（共 ' + snapItems.length + ' 项）', matchRe: /(?:全部|清空|全删)/i });
-          const choice = intentDisambig.openChoice({
-            originalText: trimmedText,
-            topic: 'pw_remove_choice',
-            question: '当前有多个在盯商品，你想停止哪一个呀？（直接回数字就行）',
-            zeroLabel: '都不删，先留着',
-            zeroMode: 'cancel',
-            options: opts,
-          });
-          emitChatTurn(choice ? choice.promptText : ('当前有多个在盯商品，直接回我「取消盯梢 1」或「清空盯梢」就能删掉哦：\n' + priceWatch.formatBriefText()));
-        } else {
-          emitChatTurn('没在盯梢列表里找到对应商品哦，你可以发「查看盯梢」看看列表，或发「清空盯梢」全部清掉～');
-        }
-        return localAck();
-      }
-      if (pwIntent.action === 'refresh') {
-        emitChatTurn('好呀，正在为你逐个复查盯梢商品的最新价格和库存，稍等几秒…');
-        (async () => {
-          await priceWatch.refreshAll({ emitAlerts: true });
-          emitChatTurn('🛍 复查完成！当前状态：\n' + priceWatch.formatBriefText());
-        })().catch(() => {});
-        return localAck();
-      }
-      if (pwIntent.action === 'add') {
-        emitChatTurn('收到！正在先帮你读取这个商品的当前价格和库存，请稍等几秒…');
-        (async () => {
-          const r = await priceWatch.addItem({ url: pwIntent.url, targetPrice: pwIntent.targetPrice });
-          if (!r || !r.ok) {
-            emitChatTurn((r && r.message) || '添加商品盯梢失败了，请检查链接是否完整～');
-            return;
-          }
-          const it = r.item;
-          const note = it.lastError ? ('\n（提示：' + it.lastError + '）') : '';
-          emitChatTurn('好哒，已经帮你盯上啦！\n' + priceWatch.formatItemSummary(it) + '\n之后每 ' + priceWatch.getSnapshot().config.intervalMinutes + ' 分钟左右会悄悄帮你看一眼，一旦售罄/被买走、补货或价格变动，立刻推消息给你～' + note);
-        })().catch((e) => emitChatTurn('读取商品页面时出错了：' + ((e && e.message) || '网络异常')));
-        return localAck();
-      }
-    }
     // 系统电源指令（关机/重启/注销/锁屏，二次确认）
     if (handlePowerIntent(trimmedText)) {
       return localAck();
@@ -4702,7 +4672,8 @@ function restartPetApp(reason = 'manual') {
     const safeReason = String(reason || 'manual').replace(/[^a-zA-Z0-9_-]/g, '') || 'manual';
     const psCmd = 'powershell.exe -NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "'
       + dstScript + '" -ParentPid ' + String(process.pid)
-      + ' -InstallDir "' + installDir + '" -Reason ' + safeReason;
+      + ' -InstallDir "' + installDir + '" -Reason ' + safeReason
+      + (typeof NOTIFY_CONFIG_FILE === 'string' && NOTIFY_CONFIG_FILE ? ' -NotifyConfig "' + NOTIFY_CONFIG_FILE + '"' : '');
     const isGlm = /FishPet-GLM$/i.test(path.basename(installDir));
     const taskName = isGlm ? 'FishPet-GLM-Manual-Restart' : 'FishPet-Manual-Restart';
     const vbsPath = path.join(workRoot, taskName + '-run.vbs');
@@ -4741,7 +4712,7 @@ function restartPetApp(reason = 'manual') {
     return false;
   }
 
-  try { if (typeof reminderCenter !== 'undefined' && reminderCenter) reminderCenter.stop(); priceWatch.stop(); } catch (e) {}
+  try { if (typeof reminderCenter !== 'undefined' && reminderCenter) reminderCenter.stop(); } catch (e) {}
   try { if (typeof megaBackup !== 'undefined' && megaBackup) megaBackup.dispose(); } catch (e) {}
   try { if (typeof mobileNotifier !== 'undefined' && mobileNotifier) mobileNotifier.dispose(); } catch (e) {}
   try { destroyTray(); } catch (e) {}
@@ -5621,6 +5592,55 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
     return;
   }
 
+  // 1.5 /market 远程查询自选股票/外汇行情（含东方财富国内直连兜底）
+  if (/^\/market(@\w+)?$/i.test(trimmed) || (getTelegramChatTarget() !== 'work' && MARKET_QUERY_PATTERN.test(trimmed))) {
+    await marketWatch.refreshAll({ emitAlerts: false });
+    const brief = marketWatch.formatBriefText();
+    await notifier.sendTelegramMessage('📊 最新自选行情：\n' + (brief || '暂未拉取到行情数据，请稍后再试。'), {
+      chatId,
+      replyMarkup: { inline_keyboard: [[{ text: '🔄 刷新行情', callback_data: 'mkt:refresh:ALL' }]] },
+    });
+    return;
+  }
+
+  // 2. /fan 远程查看或调节主板风扇（需已安装云端 hw-sensor 模块）
+  if (/^\/fan(@\w+)?(\s+.*)?$/i.test(trimmed)) {
+    const arg = trimmed.replace(/^\/fan(@\w+)?/i, '').trim();
+    const listRes = await runFanCtl(['list']);
+    const fans = listRes && listRes.ok && Array.isArray(listRes.value) ? listRes.value : [];
+    if (!fans.length) {
+      await notifier.sendTelegramMessage('未检测到可调主板风扇通道（请先在设置→云端功能模块安装「硬件温度传感与风扇调速」并确认主板支持）。', { chatId });
+      return;
+    }
+    if (!arg) {
+      const lines = fans.map((f) => '• ' + f.name + ': ' + (f.rpm != null ? Math.round(f.rpm) + ' RPM' : '') + (f.value != null ? ' (' + Math.round(f.value) + '%)' : ''));
+      await notifier.sendTelegramMessage('当前主板风扇：\n' + lines.join('\n') + '\n\n用法：/fan 65（全部设为 65%）或 /fan Fan #1 70', { chatId });
+      return;
+    }
+    const numOnly = arg.match(/^(\d{1,3})%?$/);
+    if (numOnly) {
+      const target = Math.max(0, Math.min(100, Number(numOnly[1])));
+      const okNames = [];
+      for (const f of fans) {
+        if (!f || !f.name) continue;
+        const r = await runFanCtl(['set', f.name, String(target)]);
+        if (r && r.ok) okNames.push(f.name);
+      }
+      await notifier.sendTelegramMessage(okNames.length ? ('已把 ' + okNames.join('、') + ' 调整到 ' + target + '% 啦～') : '风扇调整失败，请检查管理员权限。', { chatId });
+      return;
+    }
+    const named = arg.match(/^(.+?)\s+(\d{1,3})%?$/);
+    if (named) {
+      const fname = named[1].trim();
+      const target = Math.max(0, Math.min(100, Number(named[2])));
+      const r = await runFanCtl(['set', fname, String(target)]);
+      await notifier.sendTelegramMessage(r && r.ok ? ('已把 ' + fname + ' 调整到 ' + target + '%～') : ('调节 ' + fname + ' 失败：' + ((r && r.error) || '未知错误')), { chatId });
+      return;
+    }
+    await notifier.sendTelegramMessage('格式不太对哦～请发 /fan 查看列表，或发 /fan 65 / /fan Fan #1 70。', { chatId });
+    return;
+  }
+
   // 3. /screen 远程截屏（受锁屏和隐私软件保护）
   if (/^\/screen(@\w+)?$/i.test(trimmed) || (getTelegramChatTarget() !== 'work' && /^(?:请|麻烦|帮我)?(?:看看|发张|截个?)?(?:家里电脑)?(?:屏幕|截屏|截图)(?:看看|给我)?[吧呀呢哦？?。]*$/i.test(trimmed))) {
     try {
@@ -5855,6 +5875,47 @@ const reminderCenter = createReminderCenter({
 
 async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId, data, notifier }) {
   const parts = String(data || '').split(':');
+  if (parts[0] === 'uac') {
+    const uAct = parts[1];
+    const uId = parts.slice(2).join(':');
+    if (uAct === 'mute') {
+      if (uacWatcher) uacWatcher.muteCurrent(uId);
+      await notifier.answerCallbackQuery(callbackQueryId, '已静音本次 UAC 提醒 🔕');
+      if (messageId) {
+        await notifier.editTelegramMessageText(chatId, messageId, (text || 'UAC 授权提醒') + '\n\n🔕 已静音本次后续提醒');
+      }
+      return;
+    }
+    if (uAct === 'status') {
+      const st = uacWatcher ? await uacWatcher.getLiveStatus() : { waiting: false };
+      const msg = st.waiting
+        ? ('🛡️ UAC 授权仍在等待确认（' + (st.source || '系统审批') + '，已等待约 ' + st.waitedSec + ' 秒）')
+        : '✅ 当前没有正在等待的 UAC 授权窗口啦！';
+      await notifier.answerCallbackQuery(callbackQueryId, st.waiting ? '仍在等待确认中…' : 'UAC 已关闭 ✅');
+      await notifier.sendTelegramMessage(msg, { chatId });
+      return;
+    }
+    if (uAct === 'screen') {
+      await notifier.answerCallbackQuery(callbackQueryId, '正在截屏查看桌面…');
+      try {
+        const frame = await captureDisplayForAgent({ maxWidth: 1280, maxHeight: 800, quality: 78 });
+        await notifier.sendTelegramPhoto(
+          frame.data,
+          '当前电脑桌面（' + formatCurrentTimeTag() + '；注：Windows 安全桌面下的 UAC 弹窗本身可能不出现在截图中）',
+          { chatId }
+        );
+      } catch (err) {
+        await notifier.sendTelegramMessage('截屏暂不可用（可能处于 UAC 安全桌面或锁屏状态）：' + ((err && err.message) || 'unknown'), { chatId });
+      }
+      return;
+    }
+    await notifier.answerCallbackQuery(callbackQueryId);
+    return;
+  }
+  if (parts[0] === 'uacr') {
+    await notifier.answerCallbackQuery(callbackQueryId, '桌宠已完成重启并恢复运行 ✅');
+    return;
+  }
   if (parts[0] === 'tgtarget') {
     const next = parts[1] === 'work' ? 'work' : 'chat';
     if (next === 'work' && activeChatMode !== 'dsh') {
@@ -5909,32 +5970,6 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
         buildVoiceToggleMarkup(nextOn)
       );
     }
-    return;
-  }
-  if (parts[0] === 'pw') {
-    const pwAction = parts[1];
-    const pwId = parts.slice(2).join(':');
-    if (pwAction === 'refresh') {
-      await notifier.answerCallbackQuery(callbackQueryId, '正在复查商品最新价格与库存…');
-      if (pwId && pwId !== 'ALL') {
-        const r = await priceWatch.checkOne(pwId, { emitAlerts: false });
-        const line = (r && r.item) ? priceWatch.formatItemSummary(r.item) : '该商品已不在盯梢列表中。';
-        await notifier.sendTelegramMessage('🛍 最新复查结果：\n' + line, { chatId });
-      } else {
-        await priceWatch.refreshAll({ emitAlerts: false });
-        await notifier.sendTelegramMessage('🛍 全部盯梢商品最新状态：\n' + priceWatch.formatBriefText(), { chatId });
-      }
-      return;
-    }
-    if (pwAction === 'remove' && pwId) {
-      const r = priceWatch.removeItem(pwId);
-      await notifier.answerCallbackQuery(callbackQueryId, r.ok ? '已停止盯梢该商品 🛑' : '该商品已不在列表');
-      if (messageId && r.ok) {
-        await notifier.editTelegramMessageText(chatId, messageId, (text || '商品盯梢') + '\n\n🛑 已停止盯梢');
-      }
-      return;
-    }
-    await notifier.answerCallbackQuery(callbackQueryId);
     return;
   }
   if (parts[0] === 'mkt') {
@@ -6038,6 +6073,14 @@ const mobileNotifier = createMobileNotifier({
   onTelegramCallback: handleTelegramCallback,
 });
 
+const uacWatcher = typeof createUacWatcher === 'function'
+  ? createUacWatcher({
+      getNotifier: () => mobileNotifier,
+      log: (line) => log(line),
+    })
+  : null;
+if (uacWatcher) uacWatcher.start();
+
 function pushMobileNotification(payload) {
   try {
     const ev = String((payload && payload.event) || '');
@@ -6066,52 +6109,6 @@ function pushMobileNotification(payload) {
     });
   } catch {}
 }
-const priceWatch = createPriceWatch({
-  dataFile: path.join(USER_ACCOUNTS_DIR, 'price-watch.json'),
-  BrowserWindow,
-  log,
-  onUpdate: (snap) => {
-    if (win && !win.isDestroyed()) {
-      try { win.webContents.send('pet:price-watch-update', snap); } catch {}
-    }
-  },
-  onAlert: (alert) => {
-    log('price-watch alert kind=' + alert.kind + ' url=' + alert.url);
-    emitChatTurn(alert.chatLine);
-    pushMobileNotification({
-      event: 'priceWatch',
-      title: alert.pushTitle,
-      body: alert.pushBody,
-      priority: alert.severe ? 'urgent' : 'normal',
-      barkCall: false,
-      replyMarkup: {
-        inline_keyboard: [
-          [{ text: '🔗 打开商品页', url: alert.url }],
-          [
-            { text: '🔄 立即复查', callback_data: 'pw:refresh:' + (alert.item && alert.item.id ? alert.item.id : 'ALL') },
-            { text: '🛑 停止盯梢', callback_data: 'pw:remove:' + (alert.item && alert.item.id ? alert.item.id : '') },
-          ],
-        ],
-      },
-    });
-  },
-});
-
-ipcMain.handle('pet:price-watch-get', () => priceWatch.getSnapshot());
-ipcMain.handle('pet:price-watch-save', (_e, patch) => priceWatch.saveConfig(patch || {}));
-ipcMain.handle('pet:price-watch-add', async (_e, payload) => await priceWatch.addItem(payload || {}));
-ipcMain.handle('pet:price-watch-remove', (_e, id) => priceWatch.removeItem(id));
-ipcMain.handle('pet:price-watch-refresh', async (_e, id) => {
-  if (id) return await priceWatch.checkOne(id, { emitAlerts: false });
-  return await priceWatch.refreshAll({ emitAlerts: false });
-});
-ipcMain.handle('pet:price-watch-open-url', async (_e, rawUrl) => {
-  const u = String(rawUrl || '').trim();
-  if (!/^https?:\/\//i.test(u)) return { ok: false };
-  await shell.openExternal(u);
-  return { ok: true };
-});
-
 ipcMain.handle('pet:notify-get', () => mobileNotifier.publicState());
 ipcMain.handle('pet:notify-save', (_event, patch) => mobileNotifier.updateConfig(patch || {}));
 ipcMain.handle('pet:notify-test', () => mobileNotifier.sendTest());
@@ -6475,7 +6472,6 @@ app.whenReady().then(async () => {
   startDailyBriefWatch();
   startDismissWatch();
   reminderCenter.start();
-  priceWatch.start();
   mobileNotifier.syncPolling();
   if (getTelegramChatTarget() === 'work') armWorkStrictLock();
   else armChatStrictLock();
@@ -6483,6 +6479,6 @@ app.whenReady().then(async () => {
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
 });
 
-app.on('before-quit', () => { reminderCenter.stop(); priceWatch.stop(); megaBackup.dispose(); mobileNotifier.dispose(); destroyTray(); updater.dispose(); stopDshAutoSetup(); shutdownAgent(); });
-app.on('will-quit', () => { reminderCenter.stop(); priceWatch.stop(); megaBackup.dispose(); mobileNotifier.dispose(); destroyTray(); globalShortcut.unregisterAll(); updater.dispose(); stopDshAutoSetup(); shutdownAgent(); });
+app.on('before-quit', () => { if (uacWatcher) { try { uacWatcher.stop(); } catch {} } reminderCenter.stop(); megaBackup.dispose(); mobileNotifier.dispose(); destroyTray(); updater.dispose(); stopDshAutoSetup(); shutdownAgent(); });
+app.on('will-quit', () => { reminderCenter.stop(); megaBackup.dispose(); mobileNotifier.dispose(); destroyTray(); globalShortcut.unregisterAll(); updater.dispose(); stopDshAutoSetup(); shutdownAgent(); });
 app.on('window-all-closed', () => { mobileNotifier.dispose(); destroyTray(); updater.dispose(); stopDshAutoSetup(); shutdownAgent(); app.quit(); });

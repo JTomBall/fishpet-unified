@@ -8399,7 +8399,7 @@ async function refreshStatusPanel() {
       Number.isFinite(temp) ? (temp >= 90 ? 'is-hot' : temp >= 80 ? 'is-warn' : '') : '');
     // 数据源不同，温度含义也不同：LHM 是 CPU 核心温度，原生是主板热区
     const tempLabelEl = document.querySelector('#stTempCard span');
-    if (tempLabelEl) tempLabelEl.textContent = v.source === 'lhm' ? 'CPU 温度' : '主板热区';
+    if (tempLabelEl) tempLabelEl.textContent = (v.source === 'lhm' || v.source === 'fishpet-sensor' || v.source === 'lhm-http') ? 'CPU 温度' : '主板热区';
 
     // CPU 功耗：无值就整卡隐藏（不显示 "—/"占位"）
     const powerCard = document.getElementById('stPowerCard');
@@ -8475,6 +8475,8 @@ async function refreshStatusPanel() {
 
 function startStatusRefresh() {
   refreshStatusPanel();
+  if (typeof loadFans === 'function') loadFans();
+  if (typeof loadHwAlertConfig === 'function') loadHwAlertConfig();
   if (!statusTimer) statusTimer = setInterval(refreshStatusPanel, STATUS_REFRESH_MS);
 }
 
@@ -10804,103 +10806,227 @@ if (workStopEl) {
 }
 renderBoardState();
 
-// ---------- 风扇控制（ASUS 自用版） ----------
-// 通过主进程的 lhm-fanctl 直接写主板风扇通道，不经过 Armoury Crate。
-const FAN_NAMES = ['Fan #1', 'Fan #2', 'Fan #3'];
-const fanSliderEls = [el('fanSlider1'), el('fanSlider2'), el('fanSlider3')];
-const fanRpmTextEls = [el('fanRpmText1'), el('fanRpmText2'), el('fanRpmText3')];
+// ---------- 主板风扇调速 + 高温自动提速 + 硬件警报阈值（全三版通用） ----------
+const fanControlBlockEl = el('fanControlBlock');
+const fanSlidersWrapEl = el('fanSlidersWrap');
 const fanSettingsHintEl = el('fanSettingsHint');
+let detectedFanNames = [];
 let fanBusy = false;
 
-function renderFanRpm(index, rpm) {
-  const node = fanRpmTextEls[index];
-  if (!node) return;
-  const value = Number(rpm);
-  node.textContent = Number.isFinite(value) && value > 0 ? Math.round(value) + ' RPM' : '-- RPM';
+function ensureFanSliderRows(fans) {
+  if (!fanSlidersWrapEl) return;
+  const names = fans.map((f) => String(f && f.name || '').trim()).filter(Boolean).slice(0, 8);
+  const sig = names.join('|');
+  if (sig === detectedFanNames.join('|') && fanSlidersWrapEl.children.length === names.length) {
+    return;
+  }
+  detectedFanNames = names;
+  fanSlidersWrapEl.innerHTML = '';
+  names.forEach((fanName, idx) => {
+    const row = document.createElement('div');
+    row.className = 'fan-row';
+    const label = document.createElement('div');
+    label.className = 'fan-label';
+    const nameSpan = document.createElement('span');
+    nameSpan.textContent = fanName;
+    const valB = document.createElement('b');
+    valB.dataset.fanMeta = fanName;
+    valB.textContent = '--% · -- RPM';
+    label.appendChild(nameSpan);
+    label.appendChild(valB);
+
+    const slider = document.createElement('input');
+    slider.type = 'range';
+    slider.className = 'fan-slider';
+    slider.min = '0';
+    slider.max = '100';
+    slider.step = '1';
+    slider.value = '50';
+    slider.dataset.fanName = fanName;
+    slider.id = 'fanSlider' + (idx + 1);
+
+    slider.addEventListener('input', () => {
+      const rpmPart = valB.dataset.lastRpm ? (' · ' + valB.dataset.lastRpm + ' RPM') : '';
+      valB.textContent = slider.value + '%' + rpmPart;
+    });
+    slider.addEventListener('change', async () => {
+      if (fanBusy) return;
+      fanBusy = true;
+      try { await setFanByName(fanName, Number(slider.value)); } finally { fanBusy = false; }
+    });
+    slider.addEventListener('wheel', (event) => {
+      event.preventDefault();
+      const step = event.deltaY < 0 ? 5 : -5;
+      const cur = Number(slider.value) || 0;
+      const next = Math.max(0, Math.min(100, cur + step));
+      if (next === cur) return;
+      slider.value = String(next);
+      slider.dispatchEvent(new Event('input'));
+      slider.dispatchEvent(new Event('change'));
+    }, { passive: false });
+
+    row.appendChild(label);
+    row.appendChild(slider);
+    fanSlidersWrapEl.appendChild(row);
+  });
+}
+
+function updateFanRowDisplay(fanName, pctVal, rpmVal) {
+  if (!fanSlidersWrapEl) return;
+  const slider = fanSlidersWrapEl.querySelector('input[data-fan-name="' + CSS.escape(fanName) + '"]');
+  const meta = fanSlidersWrapEl.querySelector('b[data-fan-meta="' + CSS.escape(fanName) + '"]');
+  const pNum = Number(pctVal);
+  const rNum = Number(rpmVal);
+  if (slider && document.activeElement !== slider && Number.isFinite(pNum)) {
+    slider.value = String(Math.max(0, Math.min(100, Math.round(pNum))));
+  }
+  if (meta) {
+    const pText = Number.isFinite(pNum) ? (Math.round(pNum) + '%') : (slider ? slider.value + '%' : '--%');
+    const rText = Number.isFinite(rNum) && rNum > 0 ? String(Math.round(rNum)) : '';
+    if (rText) meta.dataset.lastRpm = rText;
+    meta.textContent = pText + (rText ? (' · ' + rText + ' RPM') : '');
+  }
 }
 
 async function loadFans() {
   if (!window.pet || typeof window.pet.fanList !== 'function') return;
   try {
     const result = await window.pet.fanList();
-    if (!result || result.ok === false) {
-      if (fanSettingsHintEl) fanSettingsHintEl.textContent = '读不到风扇';
+    const fans = result && result.ok && Array.isArray(result.fans) ? result.fans : [];
+    if (!fans.length) {
+      if (fanControlBlockEl) fanControlBlockEl.hidden = true;
       return;
     }
-    const fans = Array.isArray(result.fans) ? result.fans : [];
-    for (let i = 0; i < FAN_NAMES.length; i++) {
-      const fan = fans.find((item) => item && item.name === FAN_NAMES[i]);
-      if (!fan) continue;
-      const slider = fanSliderEls[i];
-      const numeric = Number(fan.value);
-      if (slider && document.activeElement !== slider && Number.isFinite(numeric)) {
-        slider.value = String(Math.max(0, Math.min(100, Math.round(numeric))));
-      }
-      renderFanRpm(i, Number(fan.rpm));
+    if (fanControlBlockEl) fanControlBlockEl.hidden = false;
+    ensureFanSliderRows(fans);
+    for (const fan of fans) {
+      if (!fan || !fan.name) continue;
+      updateFanRowDisplay(fan.name, fan.value, fan.rpm);
     }
-    if (fanSettingsHintEl) fanSettingsHintEl.textContent = '本机主板通道';
-  } catch (e) {
-    if (fanSettingsHintEl) fanSettingsHintEl.textContent = '读不到风扇';
+    if (fanSettingsHintEl) fanSettingsHintEl.textContent = '检测到 ' + fans.length + ' 路主板通道';
+  } catch {
+    if (fanControlBlockEl) fanControlBlockEl.hidden = true;
   }
 }
 
-async function setFan(index, value) {
+async function setFanByName(fanName, value) {
   if (!window.pet || typeof window.pet.fanSet !== 'function') return null;
   const numeric = Math.max(0, Math.min(100, Math.round(Number(value) || 0)));
   try {
-    const result = await window.pet.fanSet({ name: FAN_NAMES[index], value: numeric });
+    const result = await window.pet.fanSet({ name: fanName, value: numeric });
     if (result && result.ok) {
-      renderFanRpm(index, Number(result.rpm));
-      const slider = fanSliderEls[index];
-      if (slider && Number.isFinite(Number(result.value))) {
-        slider.value = String(Math.max(0, Math.min(100, Math.round(Number(result.value)))));
-      }
+      updateFanRowDisplay(fanName, result.value != null ? result.value : numeric, result.rpm);
     }
     return result;
-  } catch (e) {
+  } catch {
     return null;
   }
 }
 
-fanSliderEls.forEach((slider, index) => {
-  if (!slider) return;
-  slider.addEventListener('change', async () => {
-    if (fanBusy) return;
-    fanBusy = true;
-    try { await setFan(index, Number(slider.value)); } finally { fanBusy = false; }
-  });
-});
-
-document.querySelectorAll('.fan-preset').forEach((button) => {
+document.querySelectorAll('#fanControlBlock .fan-preset').forEach((button) => {
   button.addEventListener('click', async () => {
     const value = Number(button.dataset.fanValue);
-    if (!Number.isFinite(value) || fanBusy) return;
+    if (!Number.isFinite(value) || fanBusy || !detectedFanNames.length) return;
     fanBusy = true;
     try {
-      for (let i = 0; i < FAN_NAMES.length; i++) {
-        const slider = fanSliderEls[i];
-        if (slider) slider.value = String(value);
-        await setFan(i, value);
+      for (const fanName of detectedFanNames) {
+        updateFanRowDisplay(fanName, value, null);
+        await setFanByName(fanName, value);
       }
-    } finally {
-      fanBusy = false;
-    }
+    } finally { fanBusy = false; }
   });
 });
 
-// 滚轮微调：在滑块上滚一下 ±5%，同时避免带动整个状态页滚动
-fanSliderEls.forEach((slider) => {
-  if (!slider) return;
-  slider.addEventListener('wheel', (event) => {
-    event.preventDefault();
-    const step = event.deltaY < 0 ? 5 : -5;
-    const current = Number(slider.value) || 0;
-    const next = Math.max(0, Math.min(100, current + step));
-    if (next === current) return;
-    slider.value = String(next);
-    slider.dispatchEvent(new Event('change'));
-  }, { passive: false });
-});
+// ---------- 高温自动提速风扇 + 硬件警报阈值配置 ----------
+function renderHwAlertConfig(cfg) {
+  if (!cfg || typeof cfg !== 'object') return;
+  const setVal = (id, v) => { const n = el(id); if (n && document.activeElement !== n) n.value = String(v); };
+  const setChk = (id, v) => { const n = el(id); if (n) n.checked = Boolean(v); };
+  const setTxt = (id, t) => { const n = el(id); if (n) n.textContent = t; };
+
+  setChk('hwAutoFanToggle', cfg.autoFanBoostEnabled);
+  setVal('hwAutoFanTarget', cfg.autoFanTargetPct);
+  setTxt('hwAutoFanTargetVal', cfg.autoFanTargetPct + '%');
+  setVal('hwAutoFanCpuTrig', cfg.autoFanCpuTriggerC);
+  setTxt('hwAutoFanCpuTrigVal', cfg.autoFanCpuTriggerC + '°C');
+  setVal('hwAutoFanCpuRest', cfg.autoFanCpuRestoreC);
+  setTxt('hwAutoFanCpuRestVal', cfg.autoFanCpuRestoreC + '°C');
+  setVal('hwAutoFanGpuTrig', cfg.autoFanGpuTriggerC);
+  setTxt('hwAutoFanGpuTrigVal', cfg.autoFanGpuTriggerC + '°C');
+  setVal('hwAutoFanGpuRest', cfg.autoFanGpuRestoreC);
+  setTxt('hwAutoFanGpuRestVal', cfg.autoFanGpuRestoreC + '°C');
+  setTxt('hwAutoFanBadge', cfg.autoFanBoostEnabled
+    ? ('已开启 · CPU≥' + cfg.autoFanCpuTriggerC + '°C→' + cfg.autoFanTargetPct + '%')
+    : '已关闭');
+
+  setChk('hwAlertToggle', cfg.alertsEnabled);
+  setVal('hwAlertCpuTemp', cfg.cpuTempAlertC);
+  setTxt('hwAlertCpuTempVal', cfg.cpuTempAlertC + '°C');
+  setVal('hwAlertGpuTemp', cfg.gpuTempAlertC);
+  setTxt('hwAlertGpuTempVal', cfg.gpuTempAlertC + '°C');
+  setVal('hwAlertCpuLoad', cfg.cpuLoadAlertPct);
+  setTxt('hwAlertCpuLoadVal', cfg.cpuLoadAlertPct + '%');
+  setVal('hwAlertMem', cfg.memAlertPct);
+  setTxt('hwAlertMemVal', cfg.memAlertPct + '%');
+  setTxt('hwAlertBadge', cfg.alertsEnabled
+    ? ('已开启 · CPU≥' + cfg.cpuTempAlertC + '°C / 内存≥' + cfg.memAlertPct + '%')
+    : '已关闭');
+}
+
+async function loadHwAlertConfig() {
+  if (!window.pet || typeof window.pet.hwConfigGet !== 'function') return;
+  try {
+    const res = await window.pet.hwConfigGet();
+    if (res && res.ok && res.config) renderHwAlertConfig(res.config);
+  } catch {}
+}
+
+async function saveHwAlertPatch(patch) {
+  if (!window.pet || typeof window.pet.hwConfigSet !== 'function') return;
+  try {
+    const res = await window.pet.hwConfigSet(patch);
+    if (res && res.ok && res.config) renderHwAlertConfig(res.config);
+  } catch {}
+}
+
+(function bindHwAlertControls() {
+  const autoToggle = el('hwAutoFanToggle');
+  if (autoToggle) autoToggle.addEventListener('change', () => saveHwAlertPatch({ autoFanBoostEnabled: autoToggle.checked }));
+  const alertToggle = el('hwAlertToggle');
+  if (alertToggle) alertToggle.addEventListener('change', () => saveHwAlertPatch({ alertsEnabled: alertToggle.checked }));
+
+  const sliderMap = [
+    ['hwAutoFanTarget', 'hwAutoFanTargetVal', 'autoFanTargetPct', '%'],
+    ['hwAutoFanCpuTrig', 'hwAutoFanCpuTrigVal', 'autoFanCpuTriggerC', '°C'],
+    ['hwAutoFanCpuRest', 'hwAutoFanCpuRestVal', 'autoFanCpuRestoreC', '°C'],
+    ['hwAutoFanGpuTrig', 'hwAutoFanGpuTrigVal', 'autoFanGpuTriggerC', '°C'],
+    ['hwAutoFanGpuRest', 'hwAutoFanGpuRestVal', 'autoFanGpuRestoreC', '°C'],
+    ['hwAlertCpuTemp', 'hwAlertCpuTempVal', 'cpuTempAlertC', '°C'],
+    ['hwAlertGpuTemp', 'hwAlertGpuTempVal', 'gpuTempAlertC', '°C'],
+    ['hwAlertCpuLoad', 'hwAlertCpuLoadVal', 'cpuLoadAlertPct', '%'],
+    ['hwAlertMem', 'hwAlertMemVal', 'memAlertPct', '%'],
+  ];
+  for (const [id, valId, key, unit] of sliderMap) {
+    const input = el(id);
+    if (!input) continue;
+    input.addEventListener('input', () => {
+      const lbl = el(valId);
+      if (lbl) lbl.textContent = input.value + unit;
+    });
+    input.addEventListener('change', () => {
+      saveHwAlertPatch({ [key]: Number(input.value) });
+    });
+  }
+
+  const resetBtn = el('hwCfgResetBtn');
+  if (resetBtn) {
+    resetBtn.addEventListener('click', async () => {
+      if (!window.pet || typeof window.pet.hwConfigReset !== 'function') return;
+      const res = await window.pet.hwConfigReset();
+      if (res && res.ok && res.config) renderHwAlertConfig(res.config);
+    });
+  }
+})();
 
 // ---------- 桌宠表现：帧率 / 渲染质量 / 鼠标跟随 ----------
 let renderSettings = { fps: 24, quality: 'medium', mouseFollow: true };
@@ -12236,136 +12362,6 @@ function applyPetNameUi(rawName) {
   if (saveBtn && inp) saveBtn.addEventListener('click', () => submitName(inp.value));
   if (resetBtn) resetBtn.addEventListener('click', () => submitName(''));
   if (inp) inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); submitName(inp.value); } });
-})();
-
-// ---------- 海外商品盯梢 UI ----------
-(function initPriceWatchUi() {
-  const enabledSw = document.getElementById('pwEnabledSwitch');
-  const layer2Sw = document.getElementById('pwLayer2Switch');
-  const intervalSel = document.getElementById('pwIntervalSelect');
-  const urlInp = document.getElementById('pwUrlInput');
-  const targetInp = document.getElementById('pwTargetInput');
-  const addBtn = document.getElementById('pwAddBtn');
-  const refreshAllBtn = document.getElementById('pwRefreshAllBtn');
-  const hintEl = document.getElementById('pwStatusHint');
-  const listEl = document.getElementById('pwItemList');
-  if (!listEl || !window.pet || typeof window.pet.getPriceWatch !== 'function') return;
-
-  function fmtAgo(ts) {
-    if (!ts) return '未检查';
-    const sec = Math.max(0, Math.round((Date.now() - ts) / 1000));
-    if (sec < 60) return sec + '秒前';
-    const min = Math.round(sec / 60);
-    if (min < 60) return min + '分钟前';
-    return Math.round(min / 60) + '小时前';
-  }
-
-  function renderSnap(snap) {
-    if (!snap || typeof snap !== 'object') return;
-    const cfg = snap.config || {};
-    if (enabledSw) enabledSw.setAttribute('aria-checked', cfg.enabled !== false ? 'true' : 'false');
-    if (layer2Sw) layer2Sw.setAttribute('aria-checked', cfg.useLayer2 !== false ? 'true' : 'false');
-    if (intervalSel && cfg.intervalMinutes) intervalSel.value = String(cfg.intervalMinutes);
-    const items = Array.isArray(snap.items) ? snap.items : [];
-    listEl.innerHTML = '';
-    if (!items.length) {
-      const empty = document.createElement('div');
-      empty.style.cssText = 'font-size:11px;color:#8a7b96;padding:4px 0';
-      empty.textContent = '暂无盯梢商品。可以直接在聊天框发 eBay / Amazon 等海外商品链接给我～';
-      listEl.appendChild(empty);
-      return;
-    }
-    for (const it of items) {
-      const row = document.createElement('div');
-      row.style.cssText = 'padding:7px 9px;border-radius:9px;background:rgba(255,255,255,.78);border:1px solid rgba(158,137,169,.26);display:flex;flex-direction:column;gap:4px';
-      const top = document.createElement('div');
-      top.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:6px';
-      const title = document.createElement('div');
-      title.style.cssText = 'font-size:11.5px;font-weight:600;color:#3a2f46;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1';
-      title.title = it.title || it.url;
-      title.textContent = '[' + (it.siteLabel || '海外') + '] ' + (it.title || it.url);
-      const badge = document.createElement('span');
-      const av = it.availability || 'unknown';
-      const bg = av === 'in_stock' ? '#dcfce7' : (av === 'out_of_stock' || av === 'ended') ? '#fee2e2' : av === 'blocked' ? '#fef3c7' : '#f1f5f9';
-      const fg = av === 'in_stock' ? '#166534' : (av === 'out_of_stock' || av === 'ended') ? '#991b1b' : av === 'blocked' ? '#92400e' : '#475569';
-      badge.style.cssText = 'font-size:10.5px;font-weight:600;padding:1px 6px;border-radius:999px;white-space:nowrap;background:' + bg + ';color:' + fg;
-      badge.textContent = it.availabilityText || '状态未知';
-      top.appendChild(title);
-      top.appendChild(badge);
-      const mid = document.createElement('div');
-      mid.style.cssText = 'font-size:11px;color:#5b4a67;display:flex;flex-wrap:wrap;gap:6px;align-items:center';
-      const parts = [it.priceText || '未知价格'];
-      if (it.initialPriceText && it.initialPriceText !== it.priceText) parts.push('初始 ' + it.initialPriceText);
-      if (it.targetPrice) parts.push('目标 ≤ ' + it.targetPrice);
-      if (it.qtyNote) parts.push(it.qtyNote);
-      parts.push('L' + (it.lastLayer || 1) + ' · ' + fmtAgo(it.lastCheckedAt));
-      mid.textContent = parts.join(' ｜ ');
-      row.appendChild(top);
-      row.appendChild(mid);
-      if (it.lastError) {
-        const err = document.createElement('div');
-        err.style.cssText = 'font-size:10.5px;color:#b45309';
-        err.textContent = it.lastError;
-        row.appendChild(err);
-      }
-      const acts = document.createElement('div');
-      acts.style.cssText = 'display:flex;gap:5px;margin-top:2px';
-      const mkBtn = (label, fn) => {
-        const b = document.createElement('button');
-        b.type = 'button'; b.className = 'fan-preset'; b.style.cssText = 'padding:2px 8px;font-size:10.5px';
-        b.textContent = label; b.addEventListener('click', fn); return b;
-      };
-      acts.appendChild(mkBtn('打开', () => window.pet.openPriceWatchUrl(it.url)));
-      acts.appendChild(mkBtn('刷新', async () => { if (hintEl) hintEl.textContent = '正在刷新 ' + (it.siteLabel || '') + '…'; const r = await window.pet.refreshPriceWatch(it.id); if (r && r.snapshot) renderSnap(r.snapshot); if (hintEl) hintEl.textContent = '刷新完成'; }));
-      acts.appendChild(mkBtn('删除', async () => { const r = await window.pet.removePriceWatch(it.id); if (r && r.snapshot) renderSnap(r.snapshot); }));
-      row.appendChild(acts);
-      listEl.appendChild(row);
-    }
-  }
-
-  window.pet.getPriceWatch().then(renderSnap).catch(() => {});
-  if (typeof window.pet.onPriceWatchUpdate === 'function') window.pet.onPriceWatchUpdate(renderSnap);
-  if (enabledSw) enabledSw.addEventListener('click', async () => {
-    const next = enabledSw.getAttribute('aria-checked') !== 'true';
-    const snap = await window.pet.savePriceWatch({ enabled: next });
-    renderSnap(snap);
-  });
-  if (layer2Sw) layer2Sw.addEventListener('click', async () => {
-    const next = layer2Sw.getAttribute('aria-checked') !== 'true';
-    const snap = await window.pet.savePriceWatch({ useLayer2: next });
-    renderSnap(snap);
-  });
-  if (intervalSel) intervalSel.addEventListener('change', async () => {
-    const snap = await window.pet.savePriceWatch({ intervalMinutes: Number(intervalSel.value) || 15 });
-    renderSnap(snap);
-  });
-  if (addBtn && urlInp) addBtn.addEventListener('click', async () => {
-    const url = urlInp.value.trim();
-    if (!url) { if (hintEl) hintEl.textContent = '请先粘贴商品链接'; return; }
-    const tp = targetInp && targetInp.value ? Number(targetInp.value) : null;
-    addBtn.disabled = true;
-    if (hintEl) hintEl.textContent = '正在首次抓取价格与库存，请稍等…';
-    try {
-      const res = await window.pet.addPriceWatch({ url, targetPrice: tp });
-      if (!res || !res.ok) {
-        if (hintEl) hintEl.textContent = (res && res.message) || '添加失败';
-      } else {
-        urlInp.value = '';
-        if (targetInp) targetInp.value = '';
-        if (res.snapshot) renderSnap(res.snapshot);
-        if (hintEl) hintEl.textContent = res.existed ? '已更新现有盯梢项' : '已加入盯梢！';
-      }
-    } finally { addBtn.disabled = false; }
-  });
-  if (refreshAllBtn) refreshAllBtn.addEventListener('click', async () => {
-    refreshAllBtn.disabled = true;
-    if (hintEl) hintEl.textContent = '正在巡检全部盯梢商品…';
-    try {
-      const snap = await window.pet.refreshPriceWatch();
-      if (snap) renderSnap(snap);
-      if (hintEl) hintEl.textContent = '全部刷新完成';
-    } finally { refreshAllBtn.disabled = false; }
-  });
 })();
 
 // ---------- 聊天连接方式设置：DSH 桥接 / API 直连（2026-12-06） ----------
