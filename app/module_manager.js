@@ -35,7 +35,7 @@ const ADDON_CATALOG = [
     sizeHint: '约 0.3 MB',
     assetName: 'addon-dsh-bridge.zip',
     checkFiles: ['app/dsh_setup.js', 'app/dsh_tray.js', 'plugin/fishpet-emotion.tgz'],
-    ownedPaths: ['app/dsh_setup.js', 'app/dsh_tray.js', 'app/dsh-window-ctl.ps1', 'plugin/fishpet-emotion.tgz'],
+    ownedPaths: ['app/dsh_setup.js', 'app/dsh_tray.js', 'app/dsh-window-ctl.ps1', 'app/dsh-window-ctl.exe', 'plugin/fishpet-emotion.tgz'],
   },
   {
     id: 'mobile-notify',
