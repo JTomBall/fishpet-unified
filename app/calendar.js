@@ -29,16 +29,20 @@ let appleCaldav = null;
 try { appleCaldav = require('./apple_caldav'); } catch {}
 if (!appleCaldav) {
   appleCaldav = {
-    client: () => ({
+    client: {
       status: () => ({ configured: false, addonMissing: true }),
       isConfigured: () => false,
+      canWrite: () => false,
+      clearCache: () => {},
       readRange: async () => [],
       listCalendars: async () => [],
       saveConfig: () => ({ ok: false, error: 'addon-missing' }),
       clearConfig: () => ({ ok: true }),
       testConnection: async () => ({ ok: false, error: 'addon-missing' }),
       createEvent: async () => ({ ok: false, error: 'addon-missing' }),
-    }),
+      updateEvent: async () => ({ ok: false, error: 'addon-missing' }),
+      deleteEvent: async () => ({ ok: false, error: 'addon-missing' }),
+    },
   };
 }
 
@@ -118,13 +122,26 @@ function formatDateTime(d) {
 }
 
 function icsEventToShape(event) {
-  return {
+  const out = {
     subject: event.subject || '(无标题)',
     start: formatDateTime(event.start),
     end: formatDateTime(event.end),
+    allDay: Boolean(event.allDay),
     feedName: event.feedName || '',
     source: 'ics',
   };
+  if (event.eventUrl) out.eventUrl = event.eventUrl;
+  if (event.uid) out.uid = event.uid;
+  if (event.etag) out.etag = event.etag;
+  if (event.notes) out.notes = event.notes;
+  if (event.url) out.url = event.url;
+  if (event.location) out.location = event.location;
+  if (Number.isFinite(Number(event.sequence))) out.sequence = Number(event.sequence);
+  if (event.calendarUrl) out.calendarUrl = event.calendarUrl;
+  if (event.isRecurring) out.isRecurring = true;
+  if (event.start instanceof Date) out.startMs = event.start.getTime();
+  if (event.end instanceof Date) out.endMs = event.end.getTime();
+  return out;
 }
 
 async function readRangeInternal(startDate, endDate) {
@@ -221,7 +238,15 @@ async function createEvent(subject, start, end, body, reminderMinutes) {
 
 function formatEvents(events) {
   if (!Array.isArray(events) || events.length === 0) return '';
-  // 多源时按来源分组：同名源合并成一段，方便一眼看出是谁的日程
+  const todayStr = formatDate(new Date());
+  const fmtOne = (e) => {
+    const startStr = String(e.start || '');
+    const datePart = startStr.slice(0, 10);
+    const hm = e.allDay ? '全天' : startStr.slice(11, 16);
+    const when = (datePart && datePart !== todayStr) ? (datePart.slice(5) + ' ' + hm) : hm;
+    const tail = e.location ? ' @' + e.location : '';
+    return when + ' ' + e.subject + tail;
+  };
   const withFeed = events.filter((e) => e && e.feedName);
   if (withFeed.length > 0) {
     const groups = new Map();
@@ -232,24 +257,11 @@ function formatEvents(events) {
     }
     const chunks = [];
     for (const [name, list] of groups) {
-      const line = list
-        .map((e) => {
-          const time = String(e.start || '').slice(11, 16);
-          const tail = e.location ? ' @' + e.location : '';
-          return time + ' ' + e.subject + tail;
-        })
-        .join('、');
-      chunks.push('[' + name + '] ' + line);
+      chunks.push('[' + name + '] ' + list.map(fmtOne).join('、'));
     }
     return chunks.join('；');
   }
-  return events
-    .map((e) => {
-      const time = String(e.start || '').slice(11, 16);
-      const tail = e.location ? ' @' + e.location : '';
-      return time + ' ' + e.subject + tail;
-    })
-    .join('；');
+  return events.map(fmtOne).join('；');
 }
 
 module.exports = {

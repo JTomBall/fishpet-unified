@@ -46,6 +46,7 @@ const { createMigrationWizardController } = require('./migration_wizard');
 const { createAgentState, reduceAgentState } = require('./agent_state');
 const { createActivityMonitor } = require('./activity_monitor');
 const { shouldWebSearch, quickWebSearch, formatWebSearchContext } = require('./web_search');
+const routePlanner = require('./route_planner');
 const { createVoiceTts } = require('./voice_tts');
 const { createReminderCenter, parseReminderText, formatHm, formatReminderWhen, reminderQueryReply, matchReminderAckReply, buildRecentReminderContext } = require('./reminder_center');
 const { createUpdater } = require('./updater');
@@ -268,6 +269,7 @@ function loadPrefs() {
       calendarFeeds: Array.isArray(j.calendarFeeds) ? j.calendarFeeds : [],
       calendarOutlook: j.calendarOutlook === true,
       dshAutoHideOnMinimize: j.dshAutoHideOnMinimize !== false,
+      mapProvider: routePlanner.normalizeProviderId(j.mapProvider || 'google'),
     };
   } catch (e) {
     return {
@@ -283,6 +285,7 @@ function loadPrefs() {
       calendarFeeds: [],
       calendarOutlook: false,
       dshAutoHideOnMinimize: true,
+      mapProvider: 'google',
     };
   }
 }
@@ -417,6 +420,7 @@ function applyAppleCaldavConfig() {
       writeCalendarUrl: ac.writeCalendarUrl,
       writeCalendarName: ac.writeCalendarName,
       calendars: ac.calendars,
+      log: (line) => log(line),
     });
   }
 }
@@ -977,6 +981,46 @@ function handleAgentMessage(message) {
     } else if (tagged.kind === 'snapshot') {
       proactiveBridgeAvailable = true;
       if (tagged.binding && tagged.binding.sessionId) proactiveChatBound = true;
+      if (Array.isArray(tagged.recent) && tagged.recent.length > 0) {
+        const seeded = [];
+        for (const item of tagged.recent.slice(-6)) {
+          if (!item || (item.role !== 'user' && item.role !== 'assistant')) continue;
+          const clean = sanitizeContextSnippet(item.text);
+          if (clean) seeded.push({ role: item.role, text: clean, at: Date.now() });
+        }
+        if (seeded.length) recentChatContext = seeded.slice(-6);
+      }
+    } else if (tagged.kind === 'event' && tagged.data && typeof tagged.data === 'object') {
+      if (tagged.type === 'user/message') {
+        pushRecentChatTurn('user', tagged.data.text);
+      } else if (tagged.type === 'assistant/message') {
+        const rawTxt = String(tagged.data.text || '');
+        if (/\[\[(?:CAL_(?:UPDATE|DELETE|CREATE)|ROUTE_PLAN)\b/i.test(rawTxt)) {
+          if (pendingUserChatTurn) pendingUserChatTurn.rescued = true;
+          executeAssistantCalendarTags(rawTxt, String(tagged.seq || tagged.data.turn || Date.now())).catch(() => {});
+        }
+        const cleanTxt = stripDsmlArtifacts(rawTxt);
+        if (pendingUserChatTurn) {
+          pendingUserChatTurn.rawMsgLen += rawTxt.length;
+          pendingUserChatTurn.cleanMsgLen += cleanTxt.length;
+        }
+        if (cleanTxt) pushRecentChatTurn('assistant', cleanTxt);
+      } else if (tagged.type === 'turn/end') {
+        const reason = String((tagged.data.reason && tagged.data.reason.kind) || tagged.data.reason || '');
+        const snap = pendingUserChatTurn;
+        if (snap) {
+          log(`chat turn/end reason=${reason || 'done'} rawLen=${snap.rawMsgLen} cleanLen=${snap.cleanMsgLen}`);
+          const isErrOrCancel = /error|fail|abort|cancel|interrupt/i.test(reason);
+          const fresh = (Date.now() - snap.at) < 90_000;
+          if (!isErrOrCancel && fresh && !snap.rescued && snap.cleanMsgLen === 0) {
+            snap.rescued = true;
+            pendingUserChatTurn = null;
+            rescueEmptyChatTurn(snap).catch(() => {});
+          } else {
+            pendingUserChatTurn = null;
+          }
+        }
+      }
     }
   }
 
@@ -1378,6 +1422,12 @@ function createWindow() {
       nodeIntegration: false,
       backgroundThrottling: false,
     },
+  });
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(String(url || ''))) {
+      shell.openExternal(url).catch(() => {});
+    }
+    return { action: 'deny' };
   });
   applyWindowLayer(petPrefs.windowLayer);
   win.setMenu(null);
@@ -2080,6 +2130,7 @@ function loadTodayCache() {
     if (!saved || typeof saved !== 'object') return;
     if (saved.weather) { todayCache.weather = saved.weather; todayCache.weatherAt = Number(saved.weatherAt) || 0; }
     if (saved.calendar) { todayCache.calendar = saved.calendar; todayCache.calendarAt = Number(saved.calendarAt) || 0; }
+    if (Array.isArray(saved.calendarUpcoming)) { todayCache.calendarUpcoming = saved.calendarUpcoming; }
     if (saved.location) { todayCache.location = saved.location; todayCache.locationAt = Number(saved.locationAt) || 0; }
   } catch {
     // 首次运行没有缓存文件，正常
@@ -2094,7 +2145,7 @@ function saveTodayCache() {
     try {
       fs.writeFileSync(TODAY_CACHE_FILE, JSON.stringify({
         weather: todayCache.weather, weatherAt: todayCache.weatherAt,
-        calendar: todayCache.calendar, calendarAt: todayCache.calendarAt,
+        calendar: todayCache.calendar, calendarUpcoming: todayCache.calendarUpcoming, calendarAt: todayCache.calendarAt,
         location: todayCache.location, locationAt: todayCache.locationAt,
       }), 'utf8');
     } catch {
@@ -2148,9 +2199,21 @@ function buildTodaySnapshot() {
     reminders.push({ id, at: entry.at, timeText: entry.timeText, label: entry.label, inMs: Math.max(0, entry.at - now) });
   }
   reminders.sort((a, b) => a.at - b.at);
+  const ac = calendarAccountVault.appleCaldav || emptyAppleCaldav();
+  const icloudConnected = Boolean(calendar.appleCaldav && typeof calendar.appleCaldav.isConfigured === 'function' && calendar.appleCaldav.isConfigured());
+  const icloudCanWrite = Boolean(calendar.appleCaldav && typeof calendar.appleCaldav.canWrite === 'function' && calendar.appleCaldav.canWrite());
   return {
     weather: todayCache.weather ? { ok: true, value: todayCache.weather } : { ok: false, pending: true },
     calendar: todayCache.calendar ? { ok: true, value: todayCache.calendar } : { ok: false, pending: true },
+    calendarUpcoming: Array.isArray(todayCache.calendarUpcoming) ? todayCache.calendarUpcoming : [],
+    calendarSources: {
+      icloud: icloudConnected,
+      icloudCanWrite,
+      icloudCount: Array.isArray(ac.calendars) ? ac.calendars.length : 0,
+      icloudWriteName: ac.writeCalendarName || '',
+      feedsCount: Array.isArray(calendarAccountVault.feeds) ? calendarAccountVault.feeds.filter((f) => f && f.url).length : 0,
+      outlook: calendarAccountVault.outlookEnabled === true,
+    },
     timers,
     reminders,
     stopwatch: stopwatchStart ? { running: true, elapsedMs: now - stopwatchStart } : { running: false, elapsedMs: 0 },
@@ -2172,10 +2235,19 @@ async function refreshTodayCache(force) {
       saveTodayCache();
     })().catch((e) => log('today weather failed ' + ((e && e.message) || 'unknown'))));
   }
-  if (force || !todayCache.calendar || now - todayCache.calendarAt > TODAY_TTL_MS) {
-    jobs.push(calendar.readDay()
-      .then((ev) => { todayCache.calendar = ev; todayCache.calendarAt = Date.now(); saveTodayCache(); })
-      .catch((e) => log('today calendar failed ' + ((e && e.message) || 'unknown'))));
+  if (force || !todayCache.calendar || !Array.isArray(todayCache.calendarUpcoming) || now - todayCache.calendarAt > TODAY_TTL_MS) {
+    jobs.push((async () => {
+      const startDay = new Date();
+      const end7 = new Date(startDay.getTime() + 6 * 24 * 60 * 60 * 1000);
+      const all7 = await calendar.readRange(startDay, end7);
+      rememberIcloudEvents(all7);
+      const todayPrefix = calendar.formatDate(startDay);
+      const todayEvs = all7.filter((e) => String(e.start || '').startsWith(todayPrefix));
+      todayCache.calendar = todayEvs;
+      todayCache.calendarUpcoming = all7.slice(0, 12);
+      todayCache.calendarAt = Date.now();
+      saveTodayCache();
+    })().catch((e) => log('today calendar failed ' + ((e && e.message) || 'unknown'))));
   }
   await Promise.allSettled(jobs);
   todayCache.refreshing = false;
@@ -2892,16 +2964,384 @@ ipcMain.handle('pet:agent-unbind', async (_event, payload) => {
   return result;
 });
 // Calendar intents: read schedule (injected to DSH) or add appointment / local reminder.
-const CALENDAR_READ_PATTERN = /(今天|明天|后天|大后天|这周|本周|下周|周末|这几天|最近|接下来几天|待会儿|今晚|明早).*(安排|日程|行程|计划|事情|有啥事|有什么事|有空|忙不忙|开会|会议|约了|课表|什么课|啥课|上课|待办)|看看日历|查一下日历|我的日程|日程是什么|有什么安排|最近有啥安排|今天忙不忙/i;
+const CALENDAR_READ_PATTERN = /(今天|明天|后天|大后天|这周|本周|下周|周末|这几天|最近|接下来几天|待会儿|今晚|明早).*(安排|日程|行程|计划|事情|有啥事|有什么事|有空|忙不忙|开会|会议|约了|课表|什么课|啥课|上课|待办)|看看日历|查一下日历|我的日程|日程是什么|有什么安排|最近有啥安排|今天忙不忙|icloud|苹果日历|日历连|日历同步/i;
 const CALENDAR_ADD_PATTERN = /记一下|帮我记|加个?日程|添个?日程|新建日程|写进日历|放进日历|放进日程|记到日历|排进日程|安排一下|帮我排一下/i;
+
+// 近期已同步的 iCloud 日历条目缓存（用于自然语言修改/删除/动作协议回溯）
+let lastKnownIcloudEvents = [];
+const executedCalActions = new Set();
+let recentChatContext = [];
+let pendingUserChatTurn = null;
+
+function sanitizeContextSnippet(text) {
+  return String(text || '')
+    .replace(/\[(?:背景参考|画面印象参考|当前时间|日历日程)[^\]]*\]/g, '')
+    .replace(/\[\[(?:CAL_(?:UPDATE|DELETE|CREATE)|ROUTE_PLAN)\b[^\]]*\]\]/gi, '')
+    .replace(/<[｜|\s]+DSML[｜|\s]+(?:function_)?calls\b[^>]*>[\s\S]*?<\/[｜|\s]+DSML[｜|\s]+(?:function_)?calls>/gi, '')
+    .replace(/<[｜|\s]+DSML[｜|\s]+invoke\b[^>]*>[\s\S]*?<\/[｜|\s]+DSML[｜|\s]+invoke>/gi, '')
+    .replace(/<\/?[｜|\s]+DSML[｜|\s]+[^>]*>/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 180);
+}
+
+function pushRecentChatTurn(role, text) {
+  const clean = sanitizeContextSnippet(text);
+  if (!clean) return;
+  const last = recentChatContext[recentChatContext.length - 1];
+  if (last && last.role === role && last.text === clean) return;
+  recentChatContext.push({ role, text: clean, at: Date.now() });
+  if (recentChatContext.length > 6) recentChatContext = recentChatContext.slice(-6);
+}
+
+async function rescueEmptyChatTurn(snap) {
+  if (!snap || !snap.userText) return;
+  if (typeof aiService === 'undefined' || !aiService || typeof aiService.complete !== 'function') return;
+  try {
+    log('chat empty-turn rescue triggered for: ' + snap.userText.slice(0, 48));
+    const ctxText = snap.injected && snap.injected.length ? (snap.injected.join('\n') + '\n') : '';
+    const hist = recentChatContext.slice(-4).map((t) => `${t.role === 'user' ? '主人' : '大肥鱼'}：${t.text}`).join('\n');
+    const prompt =
+      '你是桌宠「大肥鱼」，性格温柔机灵带点撒娇口癖（偶尔用「唔」「呢」「啦」），严格用自然简短的中文口语直接回复主人。' +
+      '严禁输出工具调用标签、代码、bash命令或系统提示。\n' +
+      (ctxText ? ('背景事实：\n' + ctxText) : '') +
+      (hist ? ('最近对话：\n' + hist + '\n') : '') +
+      '主人刚才说：' + snap.userText + '\n请直接回复：';
+    const raw = await aiService.complete(prompt, { maxTokens: 280, temperature: 0.65, timeoutMs: 12000 });
+    const cleaned = stripDsmlArtifacts(raw);
+    if (cleaned) {
+      log('chat empty-turn rescue emitted len=' + cleaned.length);
+      emitChatTurn(cleaned);
+    }
+  } catch (e) {
+    log('chat empty-turn rescue failed: ' + ((e && e.message) || 'unknown'));
+  }
+}
+
+function rememberIcloudEvents(events) {
+  if (!Array.isArray(events)) return;
+  const valid = events.filter((e) => e && e.eventUrl);
+  if (valid.length > 0) lastKnownIcloudEvents = valid.slice(0, 20);
+}
+
+async function ensureKnownIcloudEvents() {
+  if (lastKnownIcloudEvents.length > 0) return lastKnownIcloudEvents;
+  if (!calendar.appleCaldav || typeof calendar.appleCaldav.isConfigured !== 'function' || !calendar.appleCaldav.isConfigured()) return [];
+  try {
+    const start = new Date();
+    const end = new Date(start.getTime() + 14 * 24 * 60 * 60 * 1000);
+    const all = await calendar.readRange(start, end);
+    rememberIcloudEvents(all);
+  } catch {}
+  return lastKnownIcloudEvents;
+}
+
+function parseCalTagAttrs(rawAttrs) {
+  const norm = String(rawAttrs || '')
+    .replace(/[“”„‟＂]/g, '"')
+    .replace(/[‘’‚‛＇]/g, "'")
+    .replace(/＝/g, '=');
+  const attrs = {};
+  const re = /([a-zA-Z_]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s\]]+))/g;
+  let m;
+  while ((m = re.exec(norm)) !== null) {
+    const rawVal = m[2] !== undefined ? m[2] : (m[3] !== undefined ? m[3] : m[4]);
+    attrs[m[1].toLowerCase()] = String(rawVal || '').replace(/^["'“”‘’]+|["'“”‘’]+$/g, '').trim();
+  }
+  return attrs;
+}
+
+function parseLocalDateTimeStr(str, fallbackBaseDate) {
+  const s = String(str || '').trim();
+  if (!s) return null;
+  let m = s.match(/^(\d{4})[-\/](\d{1,2})[-\/](\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?/);
+  if (m) {
+    const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4] || 0), Number(m[5] || 0), Number(m[6] || 0), 0);
+    return Number.isFinite(d.getTime()) ? d : null;
+  }
+  const base = (fallbackBaseDate && typeof fallbackBaseDate.getTime === 'function' && Number.isFinite(fallbackBaseDate.getTime())) ? fallbackBaseDate : new Date();
+  m = s.match(/^(\d{1,2})[-\/](\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?/);
+  if (m) {
+    const d = new Date(base.getFullYear(), Number(m[1]) - 1, Number(m[2]), Number(m[3] || 0), Number(m[4] || 0), Number(m[5] || 0), 0);
+    return Number.isFinite(d.getTime()) ? d : null;
+  }
+  m = s.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+  if (m) {
+    const d = new Date(base.getFullYear(), base.getMonth(), base.getDate(), Number(m[1]), Number(m[2]), Number(m[3] || 0), 0);
+    return Number.isFinite(d.getTime()) ? d : null;
+  }
+  return null;
+}
+
+function extractFirstHttpUrl(text) {
+  const m = String(text || '').match(/https?:\/\/[^\s<>"'\]）)」』]+/i);
+  if (!m) return '';
+  return m[0].replace(/[.,;!?，。！？；：]+$/g, '');
+}
+
+function getDefaultMapProviderId() {
+  return routePlanner.normalizeProviderId((petPrefs && petPrefs.mapProvider) || 'google');
+}
+
+function resolveRouteUrlForAction({ attrs = {}, rawNotes = '', proseUrl = '', proseText = '', targetUrl = '', startDate = null, endDate = null }) {
+  const preferredProvider = routePlanner.normalizeProviderId(attrs.map || attrs.provider || getDefaultMapProviderId());
+  const rawOrigin = String(attrs.origin || attrs.from || '').trim();
+  const rawDest = String(attrs.destination || attrs.dest || attrs.to || '').trim();
+  const explicitArrive = parseLocalDateTimeStr(attrs.arrive_by || attrs.arrive || attrs.arrival, startDate || endDate);
+  const explicitDepart = parseLocalDateTimeStr(attrs.depart_at || attrs.depart || attrs.time, startDate);
+  const explicitMode = String(attrs.time_mode || attrs.timemode || '').trim();
+  const timeMode = explicitMode
+    ? routePlanner.normalizeTimeMode(explicitMode)
+    : (explicitArrive ? 'arrive' : routePlanner.detectTimeModeFromText(rawNotes + ' ' + proseText));
+  const travelMode = routePlanner.normalizeTravelMode(attrs.travel_mode || attrs.travelmode || attrs.mode || 'transit');
+  const targetTime = timeMode === 'arrive'
+    ? (explicitArrive || endDate || startDate || new Date())
+    : (explicitDepart || startDate || new Date());
+
+  const rawExtractedUrl = extractFirstHttpUrl(attrs.url) || extractFirstHttpUrl(rawNotes) || proseUrl || String(targetUrl || '').trim();
+  if (rawOrigin && rawDest) {
+    const built = routePlanner.buildRoutePlanUrl({
+      provider: preferredProvider,
+      origin: rawOrigin,
+      destination: rawDest,
+      time: targetTime,
+      timeMode,
+      travelMode,
+    });
+    if (built && built.ok) return { ...built, rawExtractedUrl };
+  }
+  if (rawExtractedUrl) {
+    const up = routePlanner.upgradeRouteUrl(rawExtractedUrl, {
+      preferredProvider: attrs.map || attrs.provider ? preferredProvider : undefined,
+      departureTime: startDate || explicitDepart,
+      arrivalTime: explicitArrive || (timeMode === 'arrive' ? (endDate || startDate) : null),
+      timeMode,
+      travelMode: (attrs.travel_mode || attrs.travelmode || attrs.mode) ? travelMode : undefined,
+    });
+    return { ...up, rawExtractedUrl };
+  }
+  return { ok: false, url: '', rawExtractedUrl: '' };
+}
+
+function guardFutureCalendarDates(startDate, endDate, rawTextContext = '') {
+  if (!startDate || typeof startDate.getTime !== 'function' || !Number.isFinite(startDate.getTime())) {
+    return { start: startDate, end: endDate, correctedYear: false };
+  }
+  const now = new Date();
+  const pastThreshold = now.getTime() - 14 * 24 * 60 * 60 * 1000;
+  if (startDate.getTime() < pastThreshold && !new RegExp(`\\b${startDate.getFullYear()}\\b`).test(String(rawTextContext || ''))) {
+    const durMs = (endDate && typeof endDate.getTime === 'function' && Number.isFinite(endDate.getTime()))
+      ? Math.max(15 * 60000, endDate.getTime() - startDate.getTime())
+      : 30 * 60000;
+    const oldYear = startDate.getFullYear();
+    let cand = new Date(now.getFullYear(), startDate.getMonth(), startDate.getDate(), startDate.getHours(), startDate.getMinutes(), startDate.getSeconds(), 0);
+    if (cand.getTime() < pastThreshold) {
+      cand = new Date(now.getFullYear() + 1, startDate.getMonth(), startDate.getDate(), startDate.getHours(), startDate.getMinutes(), startDate.getSeconds(), 0);
+    }
+    log(`cal-action year-autocorrect ${oldYear} -> ${cand.getFullYear()}`);
+    return { start: cand, end: new Date(cand.getTime() + durMs), correctedYear: true };
+  }
+  return { start: startDate, end: endDate, correctedYear: false };
+}
+
+async function executeAssistantCalendarTags(rawText, turnKey = '') {
+  const src = String(rawText || '');
+  const tagRe = /\[\[(CAL_UPDATE|CAL_DELETE|CAL_CREATE|ROUTE_PLAN)\b([^\]]*)\]\]/gi;
+  const matches = [...src.matchAll(tagRe)];
+  if (!matches.length) return false;
+  const proseWithoutTags = src.replace(tagRe, ' ');
+  const proseUrl = extractFirstHttpUrl(proseWithoutTags);
+  const lastUserTurn = recentChatContext.slice().reverse().find((t) => t && t.role === 'user');
+  const userPromptText = lastUserTurn ? String(lastUserTurn.text || '') : '';
+  const hasCalAction = matches.some((m) => m[1].toUpperCase().startsWith('CAL_'));
+  if (hasCalAction) {
+    if (!calendar.appleCaldav || typeof calendar.appleCaldav.isConfigured !== 'function' || !calendar.appleCaldav.isConfigured()) {
+      emitChatTurn('⚠️ Apple iCloud 日历当前未连接（请先在「设置 → 云端功能模块」安装云同步模块并连接 iCloud 日历）。');
+      return true;
+    }
+    await ensureKnownIcloudEvents();
+  }
+  const notices = [];
+  for (const m of matches) {
+    const rawTag = m[1].toUpperCase();
+    const action = rawTag.startsWith('CAL_') ? rawTag.slice(4) : rawTag;
+    const attrs = parseCalTagAttrs(m[2]);
+    const dedupKey = `${turnKey}|${action}|${JSON.stringify(attrs)}`;
+    if (executedCalActions.has(dedupKey)) continue;
+    executedCalActions.add(dedupKey);
+    if (executedCalActions.size > 40) executedCalActions.clear();
+    log('cal-action executing ' + action + ' ' + JSON.stringify(attrs));
+    try {
+      if (action === 'ROUTE_PLAN') {
+        const refRaw = parseLocalDateTimeStr(attrs.time || attrs.start || attrs.depart_at || attrs.arrive_by);
+        const refDate = guardFutureCalendarDates(refRaw, null, userPromptText).start;
+        const routeInfo = resolveRouteUrlForAction({
+          attrs,
+          rawNotes: '',
+          proseUrl,
+          proseText: proseWithoutTags,
+          startDate: refDate,
+          endDate: refDate,
+        });
+        if (routeInfo && routeInfo.ok && routeInfo.url) {
+          const routeTitle = routeInfo.origin && routeInfo.destination
+            ? `${routeInfo.origin} → ${routeInfo.destination}`
+            : '规划路线';
+          const label = `${routeInfo.providerName || 'Google Maps'} 规划路线：${routeTitle}${routeInfo.timeLabel ? `（${routeInfo.timeLabel}）` : ''}`;
+          notices.push(`🗺️ [${label}](<${routeInfo.url}>)`);
+        }
+        continue;
+      }
+      if (action === 'UPDATE') {
+        const idx = Number(attrs.idx || attrs.index || 1) - 1;
+        let target = (idx >= 0 && idx < lastKnownIcloudEvents.length) ? lastKnownIcloudEvents[idx] : lastKnownIcloudEvents[0];
+        if (!target) {
+          if (typeof calendar.appleCaldav.clearCache === 'function') calendar.appleCaldav.clearCache();
+          await ensureKnownIcloudEvents();
+          target = (idx >= 0 && idx < lastKnownIcloudEvents.length) ? lastKnownIcloudEvents[idx] : lastKnownIcloudEvents[0];
+        }
+        if (!target || !target.eventUrl) {
+          notices.push('⚠️ 没找到要修改的 iCloud 日程条目。');
+          continue;
+        }
+        const oldStart = Number.isFinite(target.startMs) ? new Date(target.startMs) : parseLocalDateTimeStr(target.start);
+        const oldEnd = Number.isFinite(target.endMs) ? new Date(target.endMs) : (oldStart ? new Date(oldStart.getTime() + 30 * 60000) : null);
+        const durMs = (oldStart && oldEnd) ? Math.max(15 * 60000, oldEnd.getTime() - oldStart.getTime()) : 30 * 60000;
+        const rawNewStart = parseLocalDateTimeStr(attrs.start, oldStart) || oldStart;
+        const rawNewEnd = parseLocalDateTimeStr(attrs.end, rawNewStart || oldStart) || (rawNewStart ? new Date(rawNewStart.getTime() + durMs) : oldEnd);
+        const guarded = guardFutureCalendarDates(rawNewStart, rawNewEnd, userPromptText);
+        const newStart = guarded.start;
+        const newEnd = guarded.end;
+        const newSubject = String(attrs.subject || attrs.title || target.subject || '').trim() || target.subject;
+        const rawNotes = String(attrs.notes || attrs.desc || attrs.description || '').replace(/\\n/g, '\n').trim();
+        const routeInfo = resolveRouteUrlForAction({
+          attrs,
+          rawNotes,
+          proseUrl,
+          proseText: proseWithoutTags,
+          targetUrl: target.url,
+          startDate: newStart,
+          endDate: newEnd,
+        });
+        const upgradedUrl = (routeInfo && routeInfo.url) || '';
+        const rawExtractedUrl = (routeInfo && routeInfo.rawExtractedUrl) || '';
+        const providerName = (routeInfo && routeInfo.providerName) || 'Google Maps';
+        const timeLabel = (routeInfo && routeInfo.timeLabel) || (calendar.formatDate(newStart).slice(5) + ' ' + calendar.formatTime(newStart) + ' 出发');
+        let finalNotes = rawNotes || String(target.notes || '').trim();
+        if (upgradedUrl && rawExtractedUrl && finalNotes.includes(rawExtractedUrl)) {
+          finalNotes = finalNotes.split(rawExtractedUrl).join(upgradedUrl);
+        }
+        if (!finalNotes) {
+          finalNotes = upgradedUrl ? (`${providerName} 规划路线（${timeLabel}）：\n` + upgradedUrl) : '由大肥鱼同步修改';
+        }
+        const finalLocation = String(attrs.location || target.location || '').trim();
+        const res = typeof calendar.appleCaldav.updateEvent === 'function'
+          ? await calendar.appleCaldav.updateEvent(target.eventUrl, {
+              uid: target.uid,
+              etag: target.etag,
+              sequence: target.sequence,
+              subject: newSubject,
+              start: newStart,
+              end: newEnd,
+              notes: finalNotes,
+              url: upgradedUrl,
+              location: finalLocation,
+            })
+          : { ok: false, error: '请先在「设置 → 云端功能模块」更新云同步模块（addon-cloud-sync）' };
+        if (res && res.ok) {
+          if (typeof calendar.appleCaldav.clearCache === 'function') calendar.appleCaldav.clearCache();
+          try { await refreshTodayCache(true); } catch {}
+          await ensureKnownIcloudEvents();
+          const afterStr = calendar.formatDate(newStart).slice(5) + ' ' + calendar.formatTime(newStart);
+          const extraTip = upgradedUrl
+            ? `\n[${providerName} 规划路线（${timeLabel}）](<${upgradedUrl}>)（已同步写入日历 URL 栏与詳細备注）`
+            : (rawNotes ? '（已更新备注）' : '');
+          notices.push(`✅ 已真实同步修改 iCloud 日历「${target.feedName || 'iCloud'}」：${afterStr}「${newSubject}」${extraTip}`);
+        } else {
+          notices.push(`⚠️ iCloud 日历修改失败：${(res && res.error) || '服务器拒绝'}`);
+        }
+      } else if (action === 'DELETE') {
+        const idx = Number(attrs.idx || attrs.index || 1) - 1;
+        const target = (idx >= 0 && idx < lastKnownIcloudEvents.length) ? lastKnownIcloudEvents[idx] : lastKnownIcloudEvents[0];
+        if (!target || !target.eventUrl) {
+          notices.push('⚠️ 没找到要删除的 iCloud 日程条目。');
+          continue;
+        }
+        const res = typeof calendar.appleCaldav.deleteEvent === 'function'
+          ? await calendar.appleCaldav.deleteEvent(target.eventUrl)
+          : { ok: false, status: 'NO_METHOD' };
+        if (res && res.ok) {
+          if (typeof calendar.appleCaldav.clearCache === 'function') calendar.appleCaldav.clearCache();
+          try { await refreshTodayCache(true); } catch {}
+          lastKnownIcloudEvents = lastKnownIcloudEvents.filter((e) => e.eventUrl !== target.eventUrl);
+          notices.push(`✅ 已真实从 iCloud 日历删除：${String(target.start || '').slice(5, 16)}「${target.subject}」`);
+        } else {
+          notices.push(`⚠️ 删除 iCloud 日历失败（HTTP ${(res && res.status) || 'ERR'}）`);
+        }
+      } else if (action === 'CREATE') {
+        const rawStart = parseLocalDateTimeStr(attrs.start);
+        const subject = String(attrs.subject || attrs.title || '').trim();
+        if (!rawStart || !subject) {
+          notices.push('⚠️ 新建 iCloud 日程缺少有效时间或标题。');
+          continue;
+        }
+        const rawEnd = parseLocalDateTimeStr(attrs.end, rawStart) || new Date(rawStart.getTime() + 30 * 60000);
+        const guarded = guardFutureCalendarDates(rawStart, rawEnd, userPromptText);
+        const start = guarded.start;
+        const end = guarded.end;
+        const rawNotes = String(attrs.notes || attrs.desc || attrs.description || '').replace(/\\n/g, '\n').trim();
+        const routeInfo = resolveRouteUrlForAction({
+          attrs,
+          rawNotes,
+          proseUrl,
+          proseText: proseWithoutTags,
+          startDate: start,
+          endDate: end,
+        });
+        const upgradedUrl = (routeInfo && routeInfo.url) || '';
+        const rawExtractedUrl = (routeInfo && routeInfo.rawExtractedUrl) || '';
+        const providerName = (routeInfo && routeInfo.providerName) || 'Google Maps';
+        const timeLabel = (routeInfo && routeInfo.timeLabel) || (calendar.formatDate(start).slice(5) + ' ' + calendar.formatTime(start) + ' 出发');
+        let finalNotes = rawNotes;
+        if (upgradedUrl && rawExtractedUrl && finalNotes.includes(rawExtractedUrl)) {
+          finalNotes = finalNotes.split(rawExtractedUrl).join(upgradedUrl);
+        }
+        if (!finalNotes) {
+          finalNotes = upgradedUrl ? (`${providerName} 规划路线（${timeLabel}）：\n` + upgradedUrl) : '由大肥鱼同步写入';
+        }
+        const finalLocation = String(attrs.location || '').trim();
+        const res = (calendar.appleCaldav && typeof calendar.appleCaldav.canWrite === 'function' && calendar.appleCaldav.canWrite())
+          ? await calendar.appleCaldav.createEvent({ subject, start, end, notes: finalNotes, url: upgradedUrl, location: finalLocation })
+          : await calendar.createEvent(subject, start, end, finalNotes);
+        if (res && res.ok) {
+          if (typeof calendar.appleCaldav.clearCache === 'function') calendar.appleCaldav.clearCache();
+          try { await refreshTodayCache(true); } catch {}
+          await ensureKnownIcloudEvents();
+          const afterStr = calendar.formatDate(start).slice(5) + ' ' + calendar.formatTime(start);
+          const extraTip = upgradedUrl
+            ? `\n[${providerName} 规划路线（${timeLabel}）](<${upgradedUrl}>)（已同步写入日历 URL 栏与詳細备注）`
+            : (rawNotes ? '（已写入备注）' : '');
+          notices.push(`✅ 已真实写入 iCloud 日历「${res.calendarName || 'iCloud'}」：${afterStr}「${subject}」${extraTip}`);
+        } else {
+          notices.push('⚠️ 写入 iCloud 日历失败。');
+        }
+      }
+    } catch (err) {
+      log('cal-action failed: ' + ((err && err.message) || 'unknown'));
+      notices.push('⚠️ 执行 iCloud 日历同步时出错：' + ((err && err.message) || '网络异常'));
+    }
+  }
+  if (notices.length) emitChatTurn(notices.join('\n'));
+  return true;
+}
 
 async function readCalendarContext(text) {
   const raw = String(text || '');
   const now = new Date();
   let label = '今天';
   let events = [];
-  if (/这周|本周|下周|周末|这几天|最近|接下来几天/.test(raw)) {
-    label = '近期';
+  if (/这周|本周|下周|周末|这几天|最近|接下来几天|icloud|苹果日历|日历连|日历同步/i.test(raw)) {
+    label = '未来 7 天';
     const end = new Date(now.getTime() + 6 * 24 * 60 * 60 * 1000);
     events = await calendar.readRange(now, end);
   } else if (/大后天/.test(raw)) {
@@ -2918,7 +3358,16 @@ async function readCalendarContext(text) {
     events = await calendar.readDay(d);
   } else {
     events = await calendar.readDay(now);
+    if (!events.length) {
+      const end = new Date(now.getTime() + 6 * 24 * 60 * 60 * 1000);
+      const upcoming = await calendar.readRange(now, end);
+      if (upcoming.length) {
+        label = '未来 7 天';
+        events = upcoming;
+      }
+    }
   }
+  rememberIcloudEvents(events);
   const line = calendar.formatEvents(events);
   const reminders = [];
   if (typeof reminderCenter !== 'undefined' && reminderCenter) {
@@ -2937,6 +3386,18 @@ async function readCalendarContext(text) {
     }
   }
   const parts = [];
+  const ac = calendarAccountVault.appleCaldav || emptyAppleCaldav();
+  if (calendar.appleCaldav && typeof calendar.appleCaldav.isConfigured === 'function' && calendar.appleCaldav.isConfigured()) {
+    const names = Array.isArray(ac.calendars) ? ac.calendars.map((c) => c && c.name).filter(Boolean) : [];
+    const idxMapLines = lastKnownIcloudEvents.slice(0, 6).map((e, i) => `#${i + 1} ${String(e.start || '').slice(0, 16)}「${e.subject || ''}」`);
+    const canWriteFlag = typeof calendar.appleCaldav.canWrite === 'function' && calendar.appleCaldav.canWrite();
+    const writeHint = canWriteFlag
+      ? (`支持双向同步写入到「${ac.writeCalendarName || '默认日历'}」。当主人要求新建/修改/删除 iCloud 日历日程时，切勿调 bash/脚本，只需在回复末尾附一行隐藏控制指令，桌宠本体会自动拦截隐藏并真实执行同步：` +
+        `修改用 [[CAL_UPDATE idx=编号 start="YYYY-MM-DD HH:MM" subject="标题" origin="起点" destination="终点" time_mode="depart或arrive" arrive_by="YYYY-MM-DD HH:MM" notes="备注" url="https://..."]]，删除用 [[CAL_DELETE idx=编号]]，新建用 [[CAL_CREATE start="YYYY-MM-DD HH:MM" end="YYYY-MM-DD HH:MM" subject="标题" origin="起点" destination="终点" time_mode="depart或arrive" arrive_by="YYYY-MM-DD HH:MM" notes="备注" url="https://..."]]（必须用英文双引号；当前默认地图：${routePlanner.getProvider(getDefaultMapProviderId()).name}，支持用 arrive_by / time_mode="arrive" 按到达时间反搜出发时间，本体会自动补全精确本地时间戳并写入 iPhone 原生 URL 栏与詳細备注；只改时间时保留原标题勿擅自改写；日文标题须用简明地道表达如「白井駅→東京駅」「白井駅から出発し、東京駅へ」，勿造语病）` +
+        (idxMapLines.length ? ('；当前可操作编号：' + idxMapLines.join('；')) : ''))
+      : '';
+    parts.push(`Apple iCloud 日历连接状态：已成功连接（共 ${names.length} 本日历：${names.join('、') || '默认日历'}；${writeHint}）`);
+  }
   parts.push(`日历日程（${label}）：${line || '暂无日程安排'}`);
   if (reminders.length) parts.push('本机定时提醒：' + reminders.join('、'));
   if (timers.length) parts.push('进行中倒计时：' + timers.join('、'));
@@ -4400,6 +4861,7 @@ async function handlePetAgentSend(payload, sendOpts = {}) {
 
         }
     const injected = [formatCurrentTimeTag()];
+    let domainInjected = false;
     try {
       const remCtx = buildRecentReminderContext(reminderCenter, payload._autoAckedReminders || []);
       if (remCtx) injected.push(remCtx);
@@ -4413,11 +4875,41 @@ async function handlePetAgentSend(payload, sendOpts = {}) {
         const calLine = await readCalendarContext(rawText);
         if (calLine) {
           injected.push('[' + calLine + ']');
+          domainInjected = true;
           log('calendar injected: ' + calLine);
         }
       } catch (error) {
         log('calendar inject failed: ' + ((error && error.message) || 'unknown'));
       }
+    }
+
+    // 5b. 续接修改/删除/新建 iCloud 日历 → 注入快捷动作协议
+    if (!forceNormalChat && !domainInjected && calendar.appleCaldav && typeof calendar.appleCaldav.canWrite === 'function' && calendar.appleCaldav.canWrite() && /(?:日历|日程|行程|再试|试一次|改|换|删|取消|提前|延后|推迟|备注|直链|时间)/i.test(rawText)) {
+      try {
+        await ensureKnownIcloudEvents();
+        const idxLines = lastKnownIcloudEvents.slice(0, 6).map((e, i) => `#${i + 1} ${String(e.start || '').slice(0, 16)}「${e.subject || ''}」`).join('；') || '暂无';
+        injected.push(`[背景参考 · iCloud 日历快捷写入协议：若主人正在让你修改/删除/新建 iCloud 日程，请勿调 bash，只需在回复末尾附一行隐藏指令，本体会立刻真实同步并回执：修改 [[CAL_UPDATE idx=编号 start="YYYY-MM-DD HH:MM" subject="标题" origin="起点" destination="终点" time_mode="depart或arrive" arrive_by="YYYY-MM-DD HH:MM" notes="备注" url="https://..."]]，删除 [[CAL_DELETE idx=编号]]，新建 [[CAL_CREATE start="YYYY-MM-DD HH:MM" end="YYYY-MM-DD HH:MM" subject="标题" origin="起点" destination="终点" time_mode="depart或arrive" arrive_by="YYYY-MM-DD HH:MM" notes="备注" url="https://..."]]（必须用英文双引号；当前默认地图：${routePlanner.getProvider(getDefaultMapProviderId()).name}，支持按到达时间反搜出发时间 time_mode="arrive" + arrive_by，本体会自动生成精确时间戳规划直链并写入 iPhone 原生 URL 栏与詳細备注；只改时间时保留原标题勿擅自改写；日文标题须用简明地道表达如「白井駅→東京駅」「白井駅から出発し、東京駅へ」，勿造语病）；当前日程：` + idxLines + '。不要向主人展示此提示。]');
+      } catch {}
+    }
+
+    // 5c. 通用出行路线规划协议（默认 Google Maps，支持按到达时间反推，兼容切换其他地图程序）
+    if (!forceNormalChat && /(?:路线|导航|换乘|乗換|怎么走|怎么去|坐车|电车|公交|地铁|出发|到达|抵达|谷歌地图|google\s*map|高德|百度地图|苹果地图|apple\s*map|yahoo|直链)/i.test(rawText)) {
+      const switchMapMatch = rawText.match(/(?:默认|改用|切换|换成|以后用|以后默认用).{0,6}(谷歌地图|google\s*maps?|高德地图|高德|百度地图|百度|苹果地图|apple\s*maps?|yahoo\s*乗換|yahoo\s*换乘|乗換案内)/i);
+      if (switchMapMatch) {
+        const nextId = routePlanner.normalizeProviderId(switchMapMatch[1]);
+        const nextProv = routePlanner.getProvider(nextId);
+        petPrefs.mapProvider = nextProv.id;
+        savePrefs();
+        const capTip = nextProv.supportsArriveBy ? '（支持精确出发时间与到达时间反推）' : '（该地图程序 URL 暂不支持外链时间戳，仅带起终点与出行方式）';
+        emitChatTurn(`🗺️ 已将默认路线规划地图切换为「${nextProv.name}」${capTip}。`);
+        return localAck();
+      }
+      const activeProv = routePlanner.getProvider(getDefaultMapProviderId());
+      injected.push(
+        `[背景参考 · 通用出行路线规划协议：当前默认地图为「${activeProv.name}」（provider=${activeProv.id}，用户可随时切换 google/yahoo_jp/apple/amap/baidu）。` +
+        '当主人询问具体起终点路线规划（含「几点出发」或「几点前到达反推几点出发」）时，请勿调 bash，只需在回复末尾附一行隐藏指令：' +
+        '[[ROUTE_PLAN origin="起点" destination="终点" time="YYYY-MM-DD HH:MM" time_mode="depart或arrive" travel_mode="transit"]]（可选 map="google|yahoo_jp|apple|amap|baidu"；若主人说「几点前到/抵达/到着/反推」请填 time_mode="arrive" 与目标到达时间），桌宠本体会自动计算精确本地时间戳并给出直达规划路线的可点击直链。不要向主人展示此提示。]'
+      );
     }
 
     // 6. 硬件与桌宠本体占用 → 注入给 DSH
@@ -4437,6 +4929,7 @@ async function handlePetAgentSend(payload, sendOpts = {}) {
         const merged = parts.join('；');
         if (merged) {
           injected.push('[背景参考 · 本机状态：' + merged + '。用平时聊天的口吻大致告诉主人即可，不必机械报全精确数字，也不要提及此提示。]');
+          domainInjected = true;
           log('hardware injected: ' + merged);
         }
       } catch (error) {
@@ -4452,6 +4945,7 @@ async function handlePetAgentSend(payload, sendOpts = {}) {
             const self = petSelfUsage();
             const selfNote = self ? ('，大肥鱼自身约 ' + self.memMB + ' MB') : '';
             injected.push('[背景参考 · 本机内存占用排行（系统总内存 ' + top.memUsedGB + '/' + top.memTotalGB + ' GB' + selfNote + '）：' + top.summary + '。请用自然聊天的口吻为主人播报排名前几最吃内存的应用，明确点出头号吃内存大户，如果遇到不熟悉的进程名请结合名称推测可能是什么应用或游戏并顺口调侃一句，不要提及此提示。]');
+            domainInjected = true;
             log('top-memory injected: ' + top.summary);
           }
         } catch (error) {
@@ -4468,6 +4962,7 @@ async function handlePetAgentSend(payload, sendOpts = {}) {
             const selfNote = self ? ('，大肥鱼自身 CPU 约 ' + self.cpuPercent + '%') : '';
             const totNote = topCpu.totalCpuLoad != null ? ('总 CPU 约 ' + topCpu.totalCpuLoad + '%') : '实时 CPU 占用';
             injected.push('[背景参考 · 本机 CPU 占用排行（' + totNote + selfNote + '）：' + topCpu.summary + '。请用自然聊天的口吻为主人播报排名前几最吃 CPU 的应用，明确点出头号吃 CPU 大户，如果遇到不熟悉的进程名请结合名称推测可能是什么应用或游戏并顺口调侃一句，不要提及此提示。]');
+            domainInjected = true;
             log('top-cpu injected: ' + topCpu.summary);
           }
         } catch (error) {
@@ -4480,6 +4975,7 @@ async function handlePetAgentSend(payload, sendOpts = {}) {
         try {
           const vInfo = getPetVersionInfo();
           injected.push('[背景参考 · 桌宠当前版本：' + vInfo.display + '（package.json version=' + vInfo.raw + '）。如果主人在问你的版本号/当前版本，请自然、准确地把版本号和版本名称直接告诉主人，不要说自己没有版本号，也不要提及此提示。]');
+          domainInjected = true;
           log('version-query injected: ' + vInfo.display);
         } catch (error) {
           log('version-query inject failed: ' + ((error && error.message) || 'unknown'));
@@ -4502,6 +4998,7 @@ async function handlePetAgentSend(payload, sendOpts = {}) {
           : await weather.locateOrDefault();
         if (askedPlace && !loc) {
           injected.push('[背景参考 · 天气：暂时没查到「' + askedPlace + '」的天气，请温和告知主人可以换个更常见的城市名试试，不要提及此提示。]');
+          domainInjected = true;
           log('weather place not found: ' + askedPlace);
         } else if (loc) {
           const w = await weather.fetchWeather(loc);
@@ -4512,6 +5009,7 @@ async function handlePetAgentSend(payload, sendOpts = {}) {
           }
           if (line) {
             injected.push('[背景参考 · 天气：' + line + '。自然口语化回应并顺口提醒穿衣或带伞即可，不必生硬播报，也不要提及此提示。]');
+            domainInjected = true;
             log('weather injected: ' + line + (askedPlace ? ' (asked=' + askedPlace + ')' : ''));
           }
         }
@@ -4527,6 +5025,7 @@ async function handlePetAgentSend(payload, sendOpts = {}) {
         const brief = marketWatch.formatBriefText();
         if (brief) {
           injected.push('[背景参考 · 自选行情：\n' + brief + '\n用平时聊天的口吻自然告诉主人重点涨跌即可，不必机械照念全部格式或提及此提示。]');
+          domainInjected = true;
           log('market context injected');
         }
       } catch (error) {
@@ -4543,6 +5042,7 @@ async function handlePetAgentSend(payload, sendOpts = {}) {
           const gBrief = await gSvc.formatBriefForChat(rawText);
           if (gBrief) {
             injected.push('[背景参考 · 二游官方实时更新日历（严格以此处的真实日期与标注时区为准，切勿凭印象猜测或混淆北京时间与日本时间）：\n' + gBrief + '\n用平时大肥鱼聊天的口吻自然回答主人即可，不要提及此系统提示。]');
+            domainInjected = true;
             log('game calendar context injected');
           }
         }
@@ -4551,10 +5051,18 @@ async function handlePetAgentSend(payload, sendOpts = {}) {
       }
     }
 
-    // 7.7 轻量只读联网速查（仅在未命中天气/硬件/行情/二游日历时触发，回复自然带「网上说……但我不保真」）
-    if (!forceNormalChat && !forcedIntent && injected.length === 0 && (!petPrefs || petPrefs.webSearchEnabled !== false) && shouldWebSearch(rawText)) {
+    // 7.7 轻量只读联网速查（仅在未命中天气/硬件/行情/二游日历时触发，支持多轮上下文改写，回复自然带「网上说……但我不保真」）
+    if (!forceNormalChat && !forcedIntent && !domainInjected && (!petPrefs || petPrefs.webSearchEnabled !== false) && shouldWebSearch(rawText)) {
       try {
-        const sr = await quickWebSearch(rawText, { maxResults: 4 });
+        const recentTopic = (global.__lastChatTopic && (Date.now() - global.__lastChatTopic.at < 3 * 60 * 1000))
+          ? global.__lastChatTopic.text
+          : '';
+        const sr = await quickWebSearch(rawText, {
+          maxResults: 4,
+          recentTurns: recentChatContext.slice(-4),
+          aiService,
+          fallbackQuery: recentTopic,
+        });
         const wsCtx = formatWebSearchContext(sr);
         if (wsCtx) {
           injected.push(wsCtx);
@@ -4563,6 +5071,10 @@ async function handlePetAgentSend(payload, sendOpts = {}) {
       } catch (error) {
         log('web search failed: ' + ((error && error.message) || 'unknown'));
       }
+    }
+    if (trimmedText) pushRecentChatTurn('user', trimmedText);
+    if (trimmedText && trimmedText.length >= 4 && !/^(?:查一下|搜一下|帮我查|你的推荐呢|你能调用网络权限了吧)/i.test(trimmedText)) {
+      global.__lastChatTopic = { text: trimmedText.slice(0, 80), at: Date.now() };
     }
 
     // 8. 按需看屏幕 → 尊重设置权限，经 GLM-4V-Flash 识图后注入给 DSH 结合问题回答
@@ -4597,6 +5109,14 @@ async function handlePetAgentSend(payload, sendOpts = {}) {
     if (injected.length) {
       outbound.text = injected.join('\n') + '\n' + rawText;
     }
+    pendingUserChatTurn = {
+      at: Date.now(),
+      userText: trimmedText || rawText,
+      injected: injected.slice(0, 4),
+      rawMsgLen: 0,
+      cleanMsgLen: 0,
+      rescued: false,
+    };
     const activity = activityMonitor.agentActivity();
     if (activity) outbound.activity = activity;
     else delete outbound.activity;
@@ -5337,10 +5857,18 @@ async function synthesizeBreezeOnlyAudio(text) {
 }
 
 function stripDsmlArtifacts(value) {
-  return String(value == null ? '' : value)
-    .replace(/<[｜|\s]+DSML[｜|\s]+calls>[\s\S]*?<\/[｜|\s]+DSML[｜|\s]+calls>/gi, '')
+  let out = String(value == null ? '' : value)
+    .replace(/\[\[(?:CAL_(?:UPDATE|DELETE|CREATE)|ROUTE_PLAN)\b[^\]]*\]\]/gi, '')
+    .replace(/<[｜|\s]+DSML[｜|\s]+(?:function_)?calls\b[^>]*>[\s\S]*?<\/[｜|\s]+DSML[｜|\s]+(?:function_)?calls>/gi, '')
+    .replace(/<[｜|\s]+DSML[｜|\s]+(?:function_)?calls\b[\s\S]*$/gi, '')
+    .replace(/<[｜|\s]+DSML[｜|\s]+invoke\b[^>]*>[\s\S]*?<\/[｜|\s]+DSML[｜|\s]+invoke>/gi, '')
+    .replace(/<[｜|\s]+DSML[｜|\s]+invoke\b[\s\S]*$/gi, '')
     .replace(/<\/?[｜|\s]+DSML[｜|\s]+[^>]*>/gi, '')
     .trim();
+  if (/^\s*(?:cd\s+["']?[A-Za-z]:[/\\]|python(?:3)?\s+-c\s+|powershell(?:\.exe)?\s+-|curl\s+-[a-zA-Z]|node\s+-e\s+)/i.test(out)) {
+    return '';
+  }
+  return out;
 }
 
 function captureTelegramChatFrame(frame) {
