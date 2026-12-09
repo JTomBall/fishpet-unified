@@ -4,7 +4,7 @@
   "platform": "windows-x64",
   "desktop": {
     "name": "FishPet-Unified",
-    "version": "1.14"
+    "version": "1.15"
   },
   "installer": {
     "name": "FishPet-Unified-Setup-1.8.exe",
