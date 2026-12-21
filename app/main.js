@@ -148,6 +148,7 @@ const createDshTrayController = _dshTrayMod
     });
 
 const { createMarketWatchService } = require('./market_watch');
+const { createTelegramBotExt } = require('./telegram_bot_ext');
 
 const INSTALL_ROOT_NAME = path.basename(path.resolve(__dirname, '..'));
 if (process.env.PET_USER_DATA) {
@@ -3331,7 +3332,14 @@ async function executeAssistantCalendarTags(rawText, turnKey = '') {
       notices.push('⚠️ 执行 iCloud 日历同步时出错：' + ((err && err.message) || '网络异常'));
     }
   }
-  if (notices.length) emitChatTurn(notices.join('\n'));
+  if (notices.length) {
+    const joined = notices.join('\n');
+    emitChatTurn(joined);
+    if (lastTelegramChatActivity && (Date.now() - lastTelegramChatActivity.at < 90000) && mobileNotifier && mobileNotifier.telegramReady()) {
+      const tgText = joined.replace(/\[([^\]]+)\]\(<(https?:\/\/[^>]+)>\)/g, '$1\n$2');
+      mobileNotifier.sendTelegramMessage(tgText, { chatId: lastTelegramChatActivity.chatId }).catch(() => {});
+    }
+  }
   return true;
 }
 
@@ -4171,6 +4179,7 @@ const POWER_ACTIONS = {
   shutdown: { label: '关机', cmd: ['/s', '/t', '8'], tip: '8 秒后关机' },
   reboot: { label: '重启', cmd: ['/r', '/t', '8'], tip: '8 秒后重启' },
   logoff: { label: '注销', cmd: ['/l'], tip: '马上注销' },
+  sleep: { label: '睡眠', cmd: null, tip: '马上进入睡眠' },
   lock: { label: '锁屏', cmd: null, tip: '马上锁屏' },
 };
 let pendingPowerAction = null;
@@ -4181,6 +4190,7 @@ function matchPowerAction(text) {
   if (/^(?:执行)?关机(?:指令)?$/.test(s)) return 'shutdown';
   if (/^(?:执行)?重启(?:电脑|指令)?$/.test(s)) return 'reboot';
   if (/^(?:执行)?注销(?:指令)?$/.test(s)) return 'logoff';
+  if (/^(?:执行)?(?:睡眠|休眠)(?:电脑|指令)?$/.test(s)) return 'sleep';
   if (/^(?:执行)?锁屏(?:指令)?$/.test(s)) return 'lock';
   return '';
 }
@@ -4192,6 +4202,11 @@ function executePowerAction(action) {
   try {
     if (action === 'lock') {
       execFile('rundll32.exe', ['user32.dll,LockWorkStation'], { windowsHide: true });
+    } else if (action === 'sleep') {
+      execFile('powershell.exe', [
+        '-NoProfile', '-WindowStyle', 'Hidden', '-Command',
+        'Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Application]::SetSuspendState("Suspend", $false, $false)',
+      ], { windowsHide: true });
     } else {
       execFile('shutdown.exe', def.cmd, { windowsHide: true });
     }
@@ -5497,6 +5512,39 @@ function destroyTray() {
 
 // ---------- 自用版专属：iOS 推送通知与 Telegram 远程互动（Bark + Telegram Bot） ----------
 let pendingTelegramChat = null;
+let lastTelegramChatActivity = null;
+let _telegramBotExt = null;
+function getTelegramBotExt() {
+  if (!_telegramBotExt) {
+    _telegramBotExt = createTelegramBotExt({
+      marketWatch,
+      getGameCalendar: () => gameCalendar,
+      calendar,
+      reminderCenter,
+      routePlanner,
+      weather,
+      quickWebSearch,
+      shouldWebSearch,
+      formatWebSearchContext,
+      aiService,
+      uacWatcher,
+      getLogFilePath: () => LOG,
+      getDefaultMapProviderId,
+      setDefaultMapProviderId: (id) => {
+        petPrefs.mapProvider = routePlanner.normalizeProviderId(id);
+        savePrefs();
+      },
+      getTelegramChatTarget,
+      powerActions: POWER_ACTIONS,
+      executePowerAction,
+      buildVoiceToggleMarkup,
+      ensureKnownIcloudEvents,
+      refreshTodayCache,
+      log,
+    });
+  }
+  return _telegramBotExt;
+}
 // 2026-12-07：Telegram 消息目标（/work、/chat、/target 切换，持久化到 petPrefs）
 function getTelegramChatTarget() {
   return (petPrefs && petPrefs.telegramChatTarget === 'work') ? 'work' : 'chat';
@@ -5975,12 +6023,16 @@ async function formatRemoteHwStatus() {
   return parts.length ? ('家里电脑当前状态：\n' + parts.join('\n')) : '传感器暂时读不到数据呢……';
 }
 
-async function handleTelegramRemoteCommand({ chatId, text, caption, photo, document, notifier }) {
+async function handleTelegramRemoteCommand({ chatId, text, caption, photo, document, voice, notifier }) {
   let trimmed = String(text || '').trim();
   if (chatId) lastStrictChatId = String(chatId);
   if (telegramReceiveScope === 'chat') touchChatStrictInput(chatId);
   else if (telegramReceiveScope === 'work') touchWorkStrictActivity(chatId);
   const capText = String(caption || '').trim();
+
+  if (voice && !trimmed && !photo && !document) {
+    if (await getTelegramBotExt().handleCommand({ chatId, text: '', voice, notifier })) return;
+  }
 
   // A. 收到图片或文件 → 自动走本机安全备份回路（绝不传给外部 AI/视觉模型）
   if (photo || document) {
@@ -6206,6 +6258,11 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
     }
   }
 
+  // 0.85 统一扩展指令（/brief /market增强 /game /today /cal /route /weather /search /sleep /shutdown确认 /uac /notify /logs）
+  if (await getTelegramBotExt().handleCommand({ chatId, text: trimmed, voice, notifier })) {
+    return;
+  }
+
   // 2026-12-07：诊断——记录进入 /work /chat /voice /target 处理
   try { log('telegram cmd see: ' + trimmed.slice(0, 40)); } catch (e) {}
   // 0. /voice 开关 /chat 外部 API 语音朗读（默认开启）
@@ -6352,13 +6409,13 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
     return;
   }
 
-  // 1.5 /market 远程查询自选股票/外汇行情（含东方财富国内直连兜底）
-  if (/^\/market(@\w+)?$/i.test(trimmed) || (getTelegramChatTarget() !== 'work' && MARKET_QUERY_PATTERN.test(trimmed))) {
-    await marketWatch.refreshAll({ emitAlerts: false });
+  // 1.5 口语行情查询（含东方财富国内直连兜底与 Stooq 日股兜底）
+  if (getTelegramChatTarget() !== 'work' && MARKET_QUERY_PATTERN.test(trimmed)) {
+    await marketWatch.refreshAll({ emitAlerts: false, forceFresh: true });
     const brief = marketWatch.formatBriefText();
-    await notifier.sendTelegramMessage('📊 最新自选行情：\n' + (brief || '暂未拉取到行情数据，请稍后再试。'), {
+    await notifier.sendTelegramMessage('📊 最新自选行情（已强制刷新）：\n' + (brief || '暂未拉取到行情数据，请稍后再试。'), {
       chatId,
-      replyMarkup: { inline_keyboard: [[{ text: '🔄 刷新行情', callback_data: 'mkt:refresh:ALL' }]] },
+      replyMarkup: getTelegramBotExt().buildMarketReplyMarkup(),
     });
     return;
   }
@@ -6524,7 +6581,16 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
         }
       } catch {}
     }
-    const tgRemCtx = targetChannel === 'chat' ? [buildRecentReminderContext(reminderCenter, tgAcked), buildRecentScreenPeekContext()].filter(Boolean).join('\n') : '';
+    let tgDomainCtx = '';
+    if (targetChannel === 'chat') {
+      lastTelegramChatActivity = { chatId, at: Date.now() };
+      try {
+        tgDomainCtx = await getTelegramBotExt().buildChatContextForTelegram(trimmed);
+      } catch {}
+    }
+    const tgRemCtx = targetChannel === 'chat'
+      ? [buildRecentReminderContext(reminderCenter, tgAcked), buildRecentScreenPeekContext(), tgDomainCtx].filter(Boolean).join('\n')
+      : '';
     const res = await agentTransport.send({
       channel: targetChannel,
       text: targetChannel === 'work'
@@ -6663,6 +6729,9 @@ const reminderCenter = createReminderCenter({
 });
 
 async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId, data, notifier }) {
+  if (await getTelegramBotExt().handleCallback({ chatId, messageId, text, callbackQueryId, data, notifier })) {
+    return;
+  }
   const parts = String(data || '').split(':');
   if (parts[0] === 'uac') {
     const uAct = parts[1];
@@ -6942,6 +7011,16 @@ function tryInitGameCalendar({ autoRefresh = false } = {}) {
         log('game-cal voice-alert speak=' + !!payload.speak + ' auto=' + !!payload.auto);
         if (win && !win.isDestroyed()) {
           try { win.webContents.send('pet:game-cal-alert', payload); } catch {}
+        }
+        if (payload.auto === true) {
+          pushMobileNotification({
+            event: 'gameCalendar',
+            title: '🎮 二游更新日历提醒',
+            body: payload.text,
+            priority: 'normal',
+            barkCall: false,
+            replyMarkup: { inline_keyboard: [[{ text: '🎮 查看近 14 天二游日历', callback_data: 'gc:refresh' }]] },
+          });
         }
       },
     });
