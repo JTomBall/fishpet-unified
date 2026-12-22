@@ -95,6 +95,28 @@ const ADDON_CATALOG = [
     checkFiles: ['app/game_calendar.js', 'app/game-calendar-window.html'],
     ownedPaths: ['app/game_calendar.js', 'app/game-calendar-window.html'],
   },
+  {
+    id: 'portfolio-guard',
+    name: '💰 持仓收益 & 锁盈抛售哨兵',
+    desc: '持仓购入记账与实时盈亏、固定门槛锁盈/追踪移动止盈双模式三联警报、盘前/收盘每日复盘卡与桌面可视化进度条面板（通用支持 A股/港股/美股/日股）',
+    sizeHint: '约 0.02 MB',
+    assetName: 'addon-portfolio-guard.zip',
+    addedInVersion: '1.17',
+    hotActivate: true,
+    checkFiles: ['app/portfolio_tracker.js', 'app/profit_guard.js', 'app/market_ritual.js'],
+    ownedPaths: ['app/portfolio_tracker.js', 'app/profit_guard.js', 'app/market_ritual.js'],
+  },
+  {
+    id: 'doc-scanner',
+    name: '📄 生活单据拍照入日历',
+    desc: '基于内置免费多模态视觉模型，Telegram 拍照一键识别快递不在票/预约单/账单/行程单中的日期、时间、番号与地点，直写 iCloud/本地日历（含精确到达路线）与强提醒',
+    sizeHint: '约 0.01 MB',
+    assetName: 'addon-doc-scanner.zip',
+    addedInVersion: '1.17',
+    hotActivate: true,
+    checkFiles: ['app/doc_scanner.js'],
+    ownedPaths: ['app/doc_scanner.js'],
+  },
 ];
 
 function uniqueUrls(urls) {
