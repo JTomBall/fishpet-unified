@@ -117,6 +117,17 @@ const ADDON_CATALOG = [
     checkFiles: ['app/doc_scanner.js'],
     ownedPaths: ['app/doc_scanner.js'],
   },
+  {
+    id: 'mail-parcel',
+    name: '✉️ 多邮箱 IMAP 管家 & 快递追踪',
+    desc: '纯标准 IMAP 支持 Gmail / QQ / Foxmail / 网易163·126 / iCloud / Yahoo JP 及自定义邮箱：新邮件自动标已读并安全分类归档（0删除）、每日定时汇总防刷屏（默认12:40/18:00），并自动抓快递单号与送达识图定位',
+    sizeHint: '约 0.03 MB',
+    assetName: 'addon-mail-parcel.zip',
+    addedInVersion: '1.19',
+    hotActivate: true,
+    checkFiles: ['app/mail_parcel_manager.js', 'app/gmail_imap.js', 'app/parcel_tracker.js'],
+    ownedPaths: ['app/mail_parcel_manager.js', 'app/gmail_imap.js', 'app/parcel_tracker.js'],
+  },
 ];
 
 function uniqueUrls(urls) {

@@ -738,6 +738,12 @@ class MobileNotifier {
             { command: 'game', description: '二游更新日历与维护倒计时' },
             { command: 'today', description: '查看今日日程与待办提醒' },
             { command: 'cal', description: '查看近7天日程或新建（/cal add 明天 14:30 标题）' },
+            { command: 'mail', description: '多邮箱 IMAP 管家状态（/mail_digest /mail_clean /mail_setup）' },
+            { command: 'mail_digest', description: '提前查看待汇报的新邮件归档摘要（定时 12:40 / 18:00）' },
+            { command: 'mail_clean', description: '巡检多邮箱抓快递并预览安全分类归档' },
+            { command: 'mail_setup', description: '绑定邮箱 IMAP（Gmail/QQ/163/iCloud/Yahoo等）' },
+            { command: 'pkg', description: '在途快递追踪卡片（/pkg_add /pkg_refresh /pkg_done）' },
+            { command: 'balance', description: '查询 DeepSeek / DSH 实时余额与一键充值入口' },
             { command: 'route', description: '出行路线规划（默认Google Maps，支持到达反推）' },
             { command: 'weather', description: '实时天气与未来3天预报（/weather 城市）' },
             { command: 'search', description: '联网实时速查（/search 关键词）' },
@@ -867,7 +873,10 @@ class MobileNotifier {
           if (typeof upd.update_id === 'number' && upd.update_id > this.lastUpdateId) {
             this.lastUpdateId = upd.update_id;
           }
-          await this.handleIncomingUpdate(upd);
+          // 非阻塞派发：长任务/慢请求不再阻塞后续点击按钮或新消息轮询
+          this.handleIncomingUpdate(upd).catch((err) => {
+            this.log('notify telegram update handler err: ' + ((err && err.message) || 'unknown'));
+          });
         }
       } else {
         nextDelay = 5000;
@@ -951,8 +960,9 @@ class MobileNotifier {
         : ('大肥鱼远程助手在线！\n'
           + '📋 简报与信息：/brief 综合简报；/weather [城市] 天气预报；/search 关键词 联网速查\n'
           + '📊 股市行情：/market [代码|add|del|unmute] 查/管自选与单股行情（含休市盘前盘后与强制刷新）\n'
-          + '📅 日程与出行：/today /cal [add 日期时间 标题] 查写日程；/route 起点 到 终点 [时间/几点前到] 路线规划；/game 二游日历\n'
-          + '⏰ 提醒同步：/remind 18:30 买牛奶 或直接发「明天下午3点提醒我开会」；/reminders 查看/取消\n'
+          + '📅 日程与出行：/today /cal [add 日期时间 标题] 查写日程；/route 起点 到 终点 [时间/几点前到] 路线规划；/game 二游日历；/scan 拍照单据入日历\n'
+          + '✉️ 邮箱与快递：/mail [/mail_digest 定时汇总 /mail_clean /mail_setup] 全邮箱 IMAP 自动已读归档；/pkg [/pkg_add /pkg_refresh /pkg_done] 快递追踪\n'
+          + '💰 额度与提醒：/balance 查 DeepSeek/DSH 实时余额与一键充值；/remind 18:30 买牛奶；/reminders 查看/取消\n'
           + '📦 备份保险箱：发图片/文件自动备份到电脑；/backup 文本；/backups 列表；/find 关键词 找回\n'
           + '🖥 电脑与排错：/status 温度硬件；/screen 截屏；/uac 查授权；/notify 切推送；/logs 查日志；/say 说话\n'
           + '⚡ 电源管理：/lock 锁屏；/sleep 睡眠；/restart 重启桌宠；/reboot 重启；/shutdown 关机；/logoff 注销（高危操作需20秒内确认）\n'

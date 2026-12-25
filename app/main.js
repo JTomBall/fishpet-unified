@@ -148,6 +148,7 @@ const createDshTrayController = _dshTrayMod
     });
 
 const { createMarketWatchService } = require('./market_watch');
+const { createDeepSeekBalanceService } = require('./deepseek_balance');
 const { createTelegramBotExt } = require('./telegram_bot_ext');
 
 const INSTALL_ROOT_NAME = path.basename(path.resolve(__dirname, '..'));
@@ -2760,6 +2761,12 @@ async function installCloudAddonWithHooks(id) {
       res.needsRestart = false;
       res.hotActivated = true;
     }
+    if (key === 'mail-parcel') {
+      tryInitMailParcel();
+      _telegramBotExt = null;
+      res.needsRestart = false;
+      res.hotActivated = true;
+    }
     notifyNewAddonsToRenderer();
   }
   return res;
@@ -2769,8 +2776,9 @@ async function uninstallCloudAddonWithHooks(id) {
   if (key === 'game-calendar') teardownGameCalendar();
   if (key === 'portfolio-guard') { teardownPortfolioGuard(); _telegramBotExt = null; }
   if (key === 'doc-scanner') { teardownDocScanner(); _telegramBotExt = null; }
+  if (key === 'mail-parcel') { teardownMailParcel(); _telegramBotExt = null; }
   const res = await moduleManager.uninstall(key);
-  if (res && res.ok && (key === 'game-calendar' || key === 'portfolio-guard' || key === 'doc-scanner')) {
+  if (res && res.ok && (key === 'game-calendar' || key === 'portfolio-guard' || key === 'doc-scanner' || key === 'mail-parcel')) {
     if (key === 'game-calendar') refreshTrayMenu();
     res.needsRestart = false;
   }
@@ -5572,6 +5580,8 @@ function getTelegramBotExt() {
       profitGuard,
       marketRitual,
       docScanner: docScannerMod,
+      mailParcel,
+      deepSeekBalance,
       dispatchProfitGuardTest: async (ev) => { await dispatchUnifiedProfitGuardSellAlert(ev); },
       getGameCalendar: () => gameCalendar,
       calendar,
@@ -7568,6 +7578,80 @@ function teardownDocScanner() {
   docScannerMod = null;
 }
 
+// 云端可选模块：多邮箱通用 IMAP 管家 & 快递追踪 (addon-mail-parcel)
+let mailParcel = null;
+function tryInitMailParcel() {
+  const mpPath = path.join(__dirname, 'mail_parcel_manager.js');
+  if (!fs.existsSync(mpPath)) return false;
+  try {
+    teardownMailParcel();
+    for (const rel of ['gmail_imap.js', 'parcel_tracker.js', 'mail_parcel_manager.js']) {
+      try { delete require.cache[require.resolve(path.join(__dirname, rel))]; } catch {}
+    }
+    const { createMailParcelManager } = require(mpPath);
+    mailParcel = createMailParcelManager({
+      dataFile: path.join(USER_ACCOUNTS_DIR, 'mail-parcel.json'),
+      photoDir: path.join(USER_ACCOUNTS_DIR, 'parcel-photos'),
+      aiService,
+      log,
+      onAlert: async (alert) => {
+        try {
+          if (alert.speak && alert.voiceRaw) {
+            emitChatTurn(alert.voiceRaw);
+          }
+          if (alert.pushTitle && alert.pushBody && mobileNotifier) {
+            const pId = alert.parcel && alert.parcel.id ? alert.parcel.id : '';
+            const rows = [];
+            if (pId) {
+              rows.push([
+                { text: '🔄 刷物流', callback_data: 'pkg:refresh:' + pId },
+                { text: '✅ 标已签收', callback_data: 'pkg:done:' + pId },
+              ]);
+            }
+            rows.push([{ text: '📦 全部快递', callback_data: 'pkg:list' }, { text: '✉️ 整理邮箱', callback_data: 'mp:clean' }]);
+            await mobileNotifier.notify({
+              event: 'mailParcel',
+              title: alert.pushTitle,
+              body: alert.pushBody,
+              priority: alert.kind === 'parcel_delivered' ? 'urgent' : 'normal',
+              barkCall: false,
+              replyMarkup: { inline_keyboard: rows },
+            });
+          }
+        } catch (e) {
+          log('mail-parcel alert err: ' + ((e && e.message) || e));
+        }
+      },
+    });
+    mailParcel.start();
+    log('cloud addon mail-parcel hot-activated');
+    return true;
+  } catch (e) {
+    log('mail-parcel init err: ' + ((e && e.message) || e));
+    mailParcel = null;
+    return false;
+  }
+}
+
+function teardownMailParcel() {
+  try { if (mailParcel) mailParcel.stop(); } catch {}
+  mailParcel = null;
+}
+
+// DeepSeek / DSH 实时余额查询 + 低余额预警（0 消耗直连 api.deepseek.com/user/balance）
+const deepSeekBalance = createDeepSeekBalanceService({
+  dataFile: path.join(USER_ACCOUNTS_DIR, 'deepseek-balance.json'),
+  getExternalApiKey: () => {
+    try {
+      const key = petPrefs && petPrefs.customApi && petPrefs.customApi.apiKey;
+      const base = petPrefs && petPrefs.customApi && petPrefs.customApi.baseUrl;
+      if (key && (!base || /deepseek/i.test(String(base)))) return String(key).trim();
+    } catch {}
+    return '';
+  },
+  log,
+});
+
 ipcMain.handle('pet:portfolio-guards-get', async (_event, forceFresh) => {
   if (!portfolioTracker || !profitGuard) return { installed: false, positions: [], guards: [] };
   const qInfo = forceFresh
@@ -7963,6 +8047,25 @@ app.whenReady().then(async () => {
   tryInitGameCalendar();
   tryInitPortfolioGuard();
   tryInitDocScanner();
+  tryInitMailParcel();
+  deepSeekBalance.startWatcher({
+    onLowAlert: async (ev) => {
+      try {
+        if (mobileNotifier) {
+          await mobileNotifier.notify({
+            event: 'dailyBrief',
+            title: ev.title,
+            body: ev.text || ev.summary,
+            priority: 'high',
+            barkCall: false,
+            replyMarkup: ev.replyMarkup,
+          });
+        }
+      } catch (e) {
+        log('deepseek low-balance alert err: ' + ((e && e.message) || e));
+      }
+    },
+  });
   mobileNotifier.syncPolling();
   setTimeout(() => {
     try {
@@ -7977,6 +8080,6 @@ app.whenReady().then(async () => {
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
 });
 
-app.on('before-quit', () => { if (uacWatcher) { try { uacWatcher.stop(); } catch {} } stopWorkProgressMonitor(); teardownPortfolioGuard(); reminderCenter.stop(); megaBackup.dispose(); mobileNotifier.dispose(); destroyTray(); updater.dispose(); stopDshAutoSetup(); shutdownAgent(); });
-app.on('will-quit', () => { stopWorkProgressMonitor(); teardownPortfolioGuard(); reminderCenter.stop(); megaBackup.dispose(); mobileNotifier.dispose(); destroyTray(); globalShortcut.unregisterAll(); updater.dispose(); stopDshAutoSetup(); shutdownAgent(); });
+app.on('before-quit', () => { if (uacWatcher) { try { uacWatcher.stop(); } catch {} } stopWorkProgressMonitor(); teardownPortfolioGuard(); teardownMailParcel(); deepSeekBalance.stopWatcher(); reminderCenter.stop(); megaBackup.dispose(); mobileNotifier.dispose(); destroyTray(); updater.dispose(); stopDshAutoSetup(); shutdownAgent(); });
+app.on('will-quit', () => { stopWorkProgressMonitor(); teardownPortfolioGuard(); teardownMailParcel(); deepSeekBalance.stopWatcher(); reminderCenter.stop(); megaBackup.dispose(); mobileNotifier.dispose(); destroyTray(); globalShortcut.unregisterAll(); updater.dispose(); stopDshAutoSetup(); shutdownAgent(); });
 app.on('window-all-closed', () => { mobileNotifier.dispose(); destroyTray(); updater.dispose(); stopDshAutoSetup(); shutdownAgent(); app.quit(); });
