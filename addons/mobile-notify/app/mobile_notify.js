@@ -743,6 +743,12 @@ class MobileNotifier {
             { command: 'mail_clean', description: '巡检多邮箱抓快递并预览安全分类归档' },
             { command: 'mail_setup', description: '绑定邮箱 IMAP（Gmail/QQ/163/iCloud/Yahoo等）' },
             { command: 'pkg', description: '在途快递追踪卡片（/pkg_add /pkg_refresh /pkg_done）' },
+            { command: 'ledger', description: '双银行记账总览（云端模块，/ledger_mufg /ledger_smbc /ledger_bills）' },
+            { command: 'ledger_mufg', description: '查看三菱UFJ (MUFG) 残高与最近流水' },
+            { command: 'ledger_smbc', description: '查看三井住友 (SMBC) 残高与最近流水' },
+            { command: 'ledger_set', description: '更新银行残高（/ledger_set mufg 500000）' },
+            { command: 'ledger_find', description: '按商户或金额核查消费与退款（/ledger_find 关键词）' },
+            { command: 'ledger_bills', description: '查看固定账单与月末对账排期' },
             { command: 'balance', description: '查询 DeepSeek / DSH 实时余额与一键充值入口' },
             { command: 'route', description: '出行路线规划（默认Google Maps，支持到达反推）' },
             { command: 'weather', description: '实时天气与未来3天预报（/weather 城市）' },
@@ -962,6 +968,7 @@ class MobileNotifier {
           + '📊 股市行情：/market [代码|add|del|unmute] 查/管自选与单股行情（含休市盘前盘后与强制刷新）\n'
           + '📅 日程与出行：/today /cal [add 日期时间 标题] 查写日程；/route 起点 到 终点 [时间/几点前到] 路线规划；/game 二游日历；/scan 拍照单据入日历\n'
           + '✉️ 邮箱与快递：/mail [/mail_digest 定时汇总 /mail_clean /mail_setup] 全邮箱 IMAP 自动已读归档；/pkg [/pkg_add /pkg_refresh /pkg_done] 快递追踪\n'
+          + '💳 双银行记账对账：/ledger [/ledger_mufg /ledger_smbc /ledger_set /ledger_find /ledger_bills] 多银行分账、邮件 0-Token 自动记账、直传银行明细 PDF 自动平账（云端模块）\n'
           + '💰 额度与提醒：/balance 查 DeepSeek/DSH 实时余额与一键充值；/remind 18:30 买牛奶；/reminders 查看/取消\n'
           + '📦 备份保险箱：发图片/文件自动备份到电脑；/backup 文本；/backups 列表；/find 关键词 找回\n'
           + '🖥 电脑与排错：/status 温度硬件；/screen 截屏；/uac 查授权；/notify 切推送；/logs 查日志；/say 说话\n'

@@ -128,6 +128,17 @@ const ADDON_CATALOG = [
     checkFiles: ['app/mail_parcel_manager.js', 'app/gmail_imap.js', 'app/parcel_tracker.js'],
     ownedPaths: ['app/mail_parcel_manager.js', 'app/gmail_imap.js', 'app/parcel_tracker.js'],
   },
+  {
+    id: 'expense-ledger',
+    name: '💳 双银行记账 & PDF 自动对账',
+    desc: 'MUFG / SMBC 多银行分账管理、邮箱探针 0-Token 自动记账、直传银行入出金明细 PDF 纯本地平账到 ¥0，支持 /chat 口语记录残高、本月消费汇总与商户退款核查',
+    sizeHint: '约 0.11 MB',
+    assetName: 'addon-expense-ledger.zip',
+    addedInVersion: '1.20',
+    hotActivate: true,
+    checkFiles: ['app/expense_ledger.js', 'app/vendor/adobe-japan1-ucs2.json.gz'],
+    ownedPaths: ['app/expense_ledger.js', 'app/vendor/adobe-japan1-ucs2.json.gz'],
+  },
 ];
 
 function uniqueUrls(urls) {

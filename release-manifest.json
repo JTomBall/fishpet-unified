@@ -1,10 +1,10 @@
 {
   "product": "FishPet-Unified / 大肥鱼（统合版）",
-  "releaseDate": "2026-12-25",
+  "releaseDate": "2026-12-26",
   "platform": "windows-x64",
   "desktop": {
     "name": "FishPet-Unified",
-    "version": "1.19"
+    "version": "1.20"
   },
   "installer": {
     "name": "FishPet-Unified-Setup-1.8.exe",
@@ -26,6 +26,7 @@
     "game-calendar",
     "portfolio-guard",
     "doc-scanner",
-    "mail-parcel"
+    "mail-parcel",
+    "expense-ledger"
   ]
 }
