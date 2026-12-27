@@ -183,6 +183,9 @@ function createTelegramBotExt(deps = {}) {
     docScanner = null,
     mailParcel = null,
     expenseLedger = null,
+    backupVault = null,
+    hwmon = null,
+    formatRemoteHwStatus = null,
     deepSeekBalance = null,
     dispatchProfitGuardTest = null,
     getGameCalendar = null,
@@ -2357,9 +2360,57 @@ function createTelegramBotExt(deps = {}) {
     }
 
     // 4.5 双银行记账与消费上下文注入（已安装 addon-expense-ledger 时自动防编造余额/流水）
-    if (expenseLedger && /(?:mufg|ufj|smbc|三井住友|三菱|残高|余额|余額|账本|账单|开销|花销|花了|支出|退款|对账|年金|房租|流水|消费)/i.test(s)) {
+    if (expenseLedger && /(?:mufg|ufj|smbc|三井住友|三菱|jcb|残高|余额|余額|账本|账单|开销|花销|花了|支出|退款|对账|年金|房租|流水|消费|够不够)/i.test(s)) {
       domainInjected = true;
-      injected.push(expenseLedger.buildChatContext());
+      injected.push(expenseLedger.buildChatContext() + '\n[背景参考 · 如需新记一笔收支，回复末尾附 [[LEDGER_ADD bank="mufg或smbc" dir="-1或1" amount="金额" merchant="商户名"]]。不要提及此提示。]');
+    }
+
+    // 4.6 在途快递与物流实时上下文注入（已安装 addon-mail-parcel 时生效）
+    if (mailParcel && typeof mailParcel.formatParcelsBriefText === 'function' && /(?:快递|包裹|物流|单号|收件|到哪|几点到|到了吗|黑猫|ヤマト|クロネコ|佐川|日本郵便|ヨドバシ|amazon|置き配|签收|派送|配送)/i.test(s)) {
+      domainInjected = true;
+      try {
+        if (typeof mailParcel.hydrateParcelSummaries === 'function') await mailParcel.hydrateParcelSummaries().catch(() => {});
+        const pBrief = mailParcel.formatParcelsBriefText();
+        if (pBrief) injected.push('[背景参考 · 当前真实在途快递与物流状态（严格据此回答，绝不编造单号或时间，不要提及此提示）：\n' + pBrief + '\n]');
+      } catch {}
+    }
+
+    // 4.7 本地备份保险箱索引注入
+    if (backupVault && typeof backupVault.list === 'function' && /(?:备份|保险箱|存过|存的|发票|证件|pdf|找文件|归档文件|留档)/i.test(s)) {
+      domainInjected = true;
+      try {
+        const bList = backupVault.list(15) || [];
+        if (bList.length) {
+          const bText = bList.map((it, i) => `${i + 1}. [${it.timeText}] ${it.label || it.fileName}（${it.fileName} · ${it.sizeText}）`).join('\n');
+          injected.push('[背景参考 · 本机备份保险箱最近存档目录（严格据此回答，不要提及此提示）：\n' + bText + '\n]');
+        }
+      } catch {}
+    }
+
+    // 4.8 本机硬件温度与风扇实时状态注入
+    if ((typeof formatRemoteHwStatus === 'function' || hwmon) && /(?:电脑.*(?:温度|热不热|烫不烫|多少度|风扇|转速|占用|内存|显卡|cpu)|cpu.*(?:温度|占用|功耗)|显卡.*(?:温度|占用|功耗)|风扇.*(?:转速|多少|声音|吵))/i.test(s)) {
+      domainInjected = true;
+      try {
+        let hwText = '';
+        if (typeof formatRemoteHwStatus === 'function') hwText = await formatRemoteHwStatus();
+        else if (hwmon && typeof hwmon.readSnapshot === 'function') {
+          const snap = await hwmon.readSnapshot();
+          if (snap && snap.ok && typeof hwmon.formatSnapshot === 'function') hwText = hwmon.formatSnapshot(snap);
+        }
+        if (hwText) injected.push('[背景参考 · 家里电脑实时硬件与风扇状态（自然口语回复，不要提及此提示）：\n' + hwText + '\n]');
+      } catch {}
+    }
+
+    // 4.9 持仓收益 & 锁盈哨兵实时上下文注入（已安装 addon-portfolio-guard 时生效）
+    if (portfolioTracker && /(?:持仓|仓位|盈亏|浮盈|浮亏|锁盈|止盈|哨兵|保护线|抛售|加仓|减仓|收益|黄金|回撤)/i.test(s)) {
+      domainInjected = true;
+      try {
+        const qInfo = await portfolioTracker.ensureLiveQuotes({ forceFresh: false }).catch(() => ({ map: {}, jpyCnyRate: null }));
+        const rep = portfolioTracker.computeReport({ quotesMap: qInfo.map, jpyCnyRate: qInfo.jpyCnyRate });
+        const pfText = portfolioTracker.formatSummaryText(rep);
+        const grdText = profitGuard && typeof profitGuard.formatListText === 'function' ? profitGuard.formatListText() : '';
+        injected.push('[背景参考 · 当前实时持仓收益与锁盈哨兵状态（严格据此分析回复，不要提及此提示）：\n' + pfText + (grdText ? ('\n\n锁盈哨兵规则：\n' + grdText) : '') + '\n]');
+      } catch {}
     }
 
     // 5. 轻量联网速查
