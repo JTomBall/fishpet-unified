@@ -40,6 +40,7 @@ const { AgentTransport: GlmAgentTransport } = require('./glm_agent_transport');
 const glmDefaults = require('./glm_defaults');
 const aiService = require('./ai_service');
 global.fishPetAi = aiService;
+const { createPersonaCardLoader } = require('./persona_card');
 const { createModuleManager } = require('./module_manager');
 const { createWhatsNewController } = require('./whats_new');
 const { createMigrationWizardController } = require('./migration_wizard');
@@ -999,7 +1000,7 @@ function handleAgentMessage(message) {
         pushRecentChatTurn('user', tagged.data.text);
       } else if (tagged.type === 'assistant/message') {
         const rawTxt = String(tagged.data.text || '');
-        if (/\[\[(?:CAL_(?:UPDATE|DELETE|CREATE)|ROUTE_PLAN|LEDGER_ADD|REMIND_ADD|MAIL_ARCHIVE_EXEC)\b/i.test(rawTxt)) {
+        if (/\[\[(?:CAL_(?:UPDATE|DELETE|CREATE)|ROUTE_PLAN|LEDGER_ADD|REMIND_ADD|MAIL_ARCHIVE_EXEC|RULE_ADD|RULE_DEL)\b/i.test(rawTxt)) {
           if (pendingUserChatTurn) pendingUserChatTurn.rescued = true;
           executeAssistantCalendarTags(rawTxt, String(tagged.seq || tagged.data.turn || Date.now())).catch(() => {});
         }
@@ -1631,26 +1632,28 @@ function showEmotionWindow(anchor) {
     emotionWin.webContents.on('did-finish-load', () => {
       if (!emotionWin || emotionWin.isDestroyed()) return;
       emotionWin.webContents.send('pet:emotion-window-open');
-      emotionWin.showInactive();
+      emotionWin.show();
+      emotionWin.focus();
       sendEmotionWindowState(true);
     });
     emotionWin.webContents.on('did-fail-load', (_e, code, desc, url) => {
-      log('emotion-window fail-load ' + code + ' ' + desc + ' ' + url);
+      log('persona-window fail-load ' + code + ' ' + desc + ' ' + url);
       hideEmotionWindow();
     });
     emotionWin.webContents.on('console-message', (_e, level, message, line, sourceId) => {
-      log('EMOTION[' + level + '] ' + message + ' @' + (sourceId || '') + ':' + line);
+      log('PERSONA[' + level + '] ' + message + ' @' + (sourceId || '') + ':' + line);
     });
     emotionWin.on('closed', () => {
       emotionWin = null;
       sendEmotionWindowState(false);
     });
-    emotionWin.loadURL(`http://127.0.0.1:${PORT}/app/emotion-window.html`);
+    emotionWin.loadURL(`http://127.0.0.1:${PORT}/app/persona-window.html`);
   } else {
     setEmotionWindowBounds(bounds);
     if (emotionWin.webContents.isLoading()) return bounds;
     emotionWin.webContents.send('pet:emotion-window-open');
-    emotionWin.showInactive();
+    emotionWin.show();
+    emotionWin.focus();
     sendEmotionWindowState(true);
   }
   applyWindowLayer(petPrefs.windowLayer);
@@ -3212,9 +3215,122 @@ function guardFutureCalendarDates(startDate, endDate, rawTextContext = '') {
   return { start: startDate, end: endDate, correctedYear: false };
 }
 
+const fishPersonaCard = createPersonaCardLoader({
+  cardId: 'dafeiyu',
+  dataDir: app.getPath('userData'),
+  log,
+});
+
+function buildPersonaWindowSnapshot() {
+  const full = fishPersonaCard.getFullCard({ charName: getPetName(), userLabel: '主人' });
+  let providerLabel = 'DSH / DeepSeek';
+  try {
+    const st = aiService && typeof aiService.getStatus === 'function' ? aiService.getStatus() : null;
+    if (st && st.primaryTextProvider === 'zhipu-glm') providerLabel = 'GLM 免费内置';
+    else if (st && st.primaryTextProvider === 'custom-api') providerLabel = '自定义 API';
+  } catch {}
+  return { ...full, providerLabel };
+}
+
+function notifyPersonaWindowUpdated() {
+  try {
+    if (emotionWin && !emotionWin.isDestroyed()) {
+      emotionWin.webContents.send('pet:persona-updated', buildPersonaWindowSnapshot());
+    }
+  } catch {}
+}
+
+function extractPersonaRevisionJson(rawText) {
+  const s = String(rawText || '').trim();
+  if (!s) return null;
+  const fenced = s.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const cand = fenced ? fenced[1].trim() : s;
+  const first = cand.indexOf('{');
+  const last = cand.lastIndexOf('}');
+  if (first >= 0 && last > first) {
+    try {
+      const obj = JSON.parse(cand.slice(first, last + 1));
+      if (obj && typeof obj.updatedMarkdown === 'string') return obj;
+    } catch {}
+  }
+  return null;
+}
+
+ipcMain.handle('pet:persona-get', () => buildPersonaWindowSnapshot());
+ipcMain.handle('pet:persona-save', (_e, payload = {}) => {
+  const raw = String((payload && payload.raw) || '');
+  const reason = String((payload && payload.reason) || '手动编辑保存').trim();
+  const actor = String((payload && payload.actor) || 'user').trim();
+  const res = fishPersonaCard.saveRawCard(raw, { reason, actor });
+  if (res && res.ok) notifyPersonaWindowUpdated();
+  return { ...res, snapshot: buildPersonaWindowSnapshot() };
+});
+ipcMain.handle('pet:persona-rule-add', (_e, payload = {}) => {
+  const rule = String((payload && payload.rule) || '').trim();
+  const res = fishPersonaCard.addRule(rule, { actor: 'studio' });
+  if (res && res.ok) notifyPersonaWindowUpdated();
+  return { ...res, snapshot: buildPersonaWindowSnapshot() };
+});
+ipcMain.handle('pet:persona-rule-remove', (_e, payload = {}) => {
+  const index = Number.isInteger(payload && payload.index) ? payload.index : -1;
+  const keyword = String((payload && payload.keyword) || '').trim();
+  const res = fishPersonaCard.removeRule({ index, keyword }, { actor: 'studio' });
+  if (res && res.ok) notifyPersonaWindowUpdated();
+  return { ...res, snapshot: buildPersonaWindowSnapshot() };
+});
+ipcMain.handle('pet:persona-rollback', (_e, payload = {}) => {
+  const snapshotId = String((payload && payload.snapshotId) || '').trim();
+  const res = fishPersonaCard.rollbackTo(snapshotId);
+  if (res && res.ok) notifyPersonaWindowUpdated();
+  return { ...res, snapshot: buildPersonaWindowSnapshot() };
+});
+ipcMain.handle('pet:persona-ai-revise', async (_e, payload = {}) => {
+  const instruction = String((payload && payload.instruction) || '').trim();
+  const autoApply = Boolean(payload && payload.autoApply);
+  if (!instruction) return { ok: false, error: '请先输入你想如何修正人格卡' };
+  const current = fishPersonaCard.getFullCard({ charName: getPetName(), userLabel: '主人' });
+  if (!current || !current.raw) return { ok: false, error: '当前人格卡未就绪' };
+  const sysPrompt = [
+    '你是专业的人格卡修订器，负责根据主人的自然语言微调要求，精准修订一份 Markdown 格式的 AI 角色卡（dafeiyu.md）。',
+    '严格遵守以下硬性规则：',
+    '1. 保留原有 YAML Frontmatter（--- ... ---）的全部字段结构，仅在主人要求改定位时微调 tagline/anchor/tags；',
+    '2. 保留 {{char}} 和 {{user}} 占位符，不要随意删减主人未要求改动的人设段落与对话示例；',
+    '3. 如果主人提出的是日常习惯、偏好、用词约定或行为规则，必须精炼写入或更新在「### 主人长期约定与习惯」段落的无序列表（- 条目）中；',
+    '4. 如果主人要求调整性格尺度，精准改写「### 形象与气质」「### 说话风格」对应条目，使风格前后一致；',
+    '5. 严禁输出任何解释性废话，只返回严格合法的 JSON 对象：{"summary":"1-2句简明中文变更摘要","updatedMarkdown":"修订后的完整Markdown全文"}。',
+  ].join('\n');
+  const userPrompt = `【主人的修正要求】\n${instruction}\n\n【当前人格卡完整原文】\n${current.raw}`;
+  try {
+    const res = await aiService.complete({
+      systemPrompt: sysPrompt,
+      userPrompt,
+      temperature: 0.25,
+      maxTokens: 2800,
+      timeoutMs: 38000,
+    });
+    if (!res || !res.ok || !res.text) return { ok: false, error: `自动修正调用失败：${(res && res.error) || '模型无返回'}` };
+    const parsed = extractPersonaRevisionJson(res.text);
+    if (!parsed || !parsed.updatedMarkdown || parsed.updatedMarkdown.trim().length < 60) {
+      return { ok: false, error: '模型返回格式不完整，未修改原人格卡，请换种说法重试' };
+    }
+    const updatedMarkdown = String(parsed.updatedMarkdown).replace(/\r\n/g, '\n').trim() + '\n';
+    const summary = String(parsed.summary || `已按「${instruction.slice(0, 28)}」完成修订`).trim();
+    const diff = fishPersonaCard.computeSimpleLineDiff(current.raw, updatedMarkdown);
+    if (autoApply) {
+      const saved = fishPersonaCard.saveRawCard(updatedMarkdown, { reason: `AI自动修正：${summary.slice(0, 48)}`, actor: 'dsh-ai' });
+      if (!saved || !saved.ok) return { ok: false, error: (saved && saved.error) || '保存失败' };
+      notifyPersonaWindowUpdated();
+      return { ok: true, applied: true, provider: res.provider || '', model: res.model || '', summary, updatedMarkdown: saved.raw, diff, snapshot: buildPersonaWindowSnapshot() };
+    }
+    return { ok: true, applied: false, provider: res.provider || '', model: res.model || '', summary, updatedMarkdown, diff };
+  } catch (err) {
+    return { ok: false, error: (err && err.message) || '自动修正异常' };
+  }
+});
+
 async function executeAssistantCalendarTags(rawText, turnKey = '') {
   const src = String(rawText || '');
-  const tagRe = /\[\[(CAL_UPDATE|CAL_DELETE|CAL_CREATE|ROUTE_PLAN|LEDGER_ADD|REMIND_ADD|MAIL_ARCHIVE_EXEC)\b([^\]]*)\]\]/gi;
+  const tagRe = /\[\[(CAL_UPDATE|CAL_DELETE|CAL_CREATE|ROUTE_PLAN|LEDGER_ADD|REMIND_ADD|MAIL_ARCHIVE_EXEC|RULE_ADD|RULE_DEL)\b([^\]]*)\]\]/gi;
   const matches = [...src.matchAll(tagRe)];
   if (!matches.length) return false;
   const proseWithoutTags = src.replace(tagRe, ' ');
@@ -3280,6 +3396,28 @@ async function executeAssistantCalendarTags(rawText, turnKey = '') {
             notices.push(r && r.ok
               ? `✅ 已执行邮箱安全归档（移动 ${r.totalMoved || r.moved || 0} 封，0 删信）`
               : `⚠️ 执行归档失败：${(r && r.error) || '归档预览已过期，可重新扫一次邮箱'}`);
+          }
+        }
+        continue;
+      }
+      if (action === 'RULE_ADD') {
+        const ruleText = String(attrs.rule || attrs.text || attrs.content || '').trim();
+        if (ruleText && fishPersonaCard) {
+          const r = fishPersonaCard.addRule(ruleText, { actor: 'chat-auto' });
+          if (r && r.ok) {
+            notifyPersonaWindowUpdated();
+            notices.push(r.duplicate ? `📌 这条约定已在人格卡里啦：「${r.rule}」` : `🎭 已永久写入人格卡约定：「${r.rule}」`);
+          }
+        }
+        continue;
+      }
+      if (action === 'RULE_DEL') {
+        const kw = String(attrs.keyword || attrs.rule || attrs.text || '').trim();
+        if (kw && fishPersonaCard) {
+          const r = fishPersonaCard.removeRule({ keyword: kw }, { actor: 'chat-auto' });
+          if (r && r.ok) {
+            notifyPersonaWindowUpdated();
+            notices.push(`🗑️ 已从人格卡移除约定：「${r.removed}」`);
           }
         }
         continue;
@@ -4219,6 +4357,8 @@ function handleReminderManage(text, opts = {}) {
     return true;
   };
   if (!raw || raw.length > 60) return false;
+  if (/(?:邮箱|邮件|gmail|快递|包裹|账单|账本|残高|余额|持仓|哨兵|备份|行情|天气|路线|扫一?下|查一?下|翻一?下)/i.test(raw)) return false;
+  if (/(?:对不对|是不是|有没有|好像|看看.{0,12}(?:时间|对不对|有没有|是不是))/.test(raw) && !/^(?:帮我|请|麻烦)?(?:把|取消|删掉|删除|修改|改)/.test(raw)) return false;
   if (!/提醒|闹钟/.test(raw)) {
     if (/(?:日程|日历|哨兵|备份|快递|包裹|账单|订单|交易|持仓|邮件)/.test(raw)) return false;
     if (!/^(?:晚|推迟|延后|提前|改|取消|删掉)/.test(raw)) return false;
@@ -4253,6 +4393,7 @@ function handleReminderManage(text, opts = {}) {
   const changeText = hintMatch[2].trim();
   const hits = matchUpcomingReminders(hint);
   if (!hits.length) {
+    if (hint.length > 12 || /(?:\s|，|,|。)/.test(hint) || !/(?:提醒|闹钟)/.test(raw)) return false;
     return respond(hint
       ? ('没找到「' + hint + '」相关的提醒，先告诉我有哪些、或者先把提醒设好再来改吧～')
       : '现在没有待触发的提醒可以改哦。');
@@ -5198,6 +5339,14 @@ async function handlePetAgentSend(payload, sendOpts = {}) {
 
         }
     const injected = [formatCurrentTimeTag()];
+    try {
+      const personaCtx = fishPersonaCard.buildDesktopContextTag({
+        charName: getPetName(),
+        userLabel: '主人',
+        includeRuleProtocol: true,
+      });
+      if (personaCtx) injected.push(personaCtx);
+    } catch {}
     let domainInjected = false;
     try {
       const remCtx = buildRecentReminderContext(reminderCenter, payload._autoAckedReminders || []);
@@ -5404,6 +5553,13 @@ async function handlePetAgentSend(payload, sendOpts = {}) {
               const idxLines = known.slice(0, 6).map((e, i) => `#${i + 1} ${e.start}「${e.subject}」(${e.feedName || 'iCloud'})`).join('；');
               injected.push('[背景参考 · 当前 iCloud 日程列表：' + idxLines + '。不要提及此提示。]');
             }
+          }
+          if (/(?:提醒|闹钟|日程|时间|对不对|推迟|延后|提前|改到)/.test(rawText)) {
+            const upRems = reminderCenter.listUpcoming().slice(0, 8);
+            const remLines = upRems.length
+              ? upRems.map((r, i) => `${i + 1}. ${formatReminderWhen(r)}「${r.label}」`).join('；')
+              : '当前本机无待触发的本地提醒';
+            injected.push('[背景参考 · 当前本机待触发提醒列表（用于与刚扫出的邮件时间逐条核对；如需补设本机提醒可附 [[REMIND_ADD time="YYYY-MM-DD HH:MM" label="内容" urgent="false"]]）：' + remLines + '。不要提及此提示。]');
           }
         }
       } catch {}
@@ -6642,6 +6798,19 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
       const ext = path.extname(originalName) || path.extname(dl.filePath || '') || (isDoc ? '.bin' : '.jpg');
       const mime = isDoc ? String(document.mime_type || '') : 'image/jpeg';
       const isPdfDoc = isDoc && (/\.pdf$/i.test(ext) || /application\/pdf/i.test(mime));
+      const isCsvDoc = isDoc && (/\.csv$/i.test(ext) || /text\/csv/i.test(mime));
+      if (isCsvDoc && expenseLedger && typeof expenseLedger.importPayPayCsvBuffer === 'function') {
+        const csvMod = tryRequire('./paypay_csv');
+        if (csvMod) {
+          const looksPayPay = /(?:paypay|ペイペイ|取引履歴|明细|账单|记账|对账)/i.test(originalName + ' ' + capText)
+            || csvMod.isPayPayCsvText(csvMod.decodeCsvBuffer(dl.buffer));
+          if (looksPayPay) {
+            const ppRes = expenseLedger.importPayPayCsvBuffer(dl.buffer, { fileName: originalName || 'paypay.csv' });
+            await notifier.sendTelegramMessage(expenseLedger.formatPayPayImportReport(ppRes), { chatId });
+            return;
+          }
+        }
+      }
       if (isPdfDoc && expenseLedger && (/(?:入出金|明細|明细|通帳|通帐|三菱|mufg|ufj|smbc|三井住友|statement|bank)/i.test(originalName) || /(?:对账|理账|平账|记账|账单|明细|入出金|mufg|ufj|smbc)/i.test(capText))) {
         await getTelegramBotExt().handleBankPdfMessage({
           chatId,
@@ -6727,6 +6896,14 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
   }
 
   if (!trimmed) return;
+
+  // A-0.5 二游日课 & 月卡/战令命令（/daily /pass /mp /bp，云端模块已安装时启用）
+  if (gameDailyTracker) {
+    if (await gameDailyTracker.handleTelegramCommand({ chatId, text: trimmed, notifier })) {
+      emitGameDailyUpdateToWin();
+      return;
+    }
+  }
 
   // A0. 紧急逃生舱：显式 /restart 与 /rollback 永远优先于所有扩展模块，防止扩展抛错时把远程恢复锁死
   if (/^\/restart(@\w+)?$/i.test(trimmed)) {
@@ -7488,6 +7665,12 @@ const reminderCenter = createReminderCenter({
 });
 
 async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId, data, notifier }) {
+  if (gameDailyTracker) {
+    if (await gameDailyTracker.handleTelegramCallback({ chatId, messageId, callbackQueryId, data, notifier })) {
+      emitGameDailyUpdateToWin();
+      return;
+    }
+  }
   // -1.5 联想思维快捷按钮（assoc:<token>）→ 一键把联想话术发给大肥鱼 /chat 执行
   if (String(data || '').startsWith('assoc:')) {
     const tok = String(data || '').slice(6).trim();
@@ -7830,6 +8013,7 @@ function tryInitGameCalendar({ autoRefresh = false } = {}) {
       },
     });
     gameCalendar.start();
+    ensureGameDailyLoaded();
     broadcastGameCalendarSnapshot(gameCalendar.getSnapshot());
     if (autoRefresh) gameCalendar.refresh(false).catch(() => {});
     return gameCalendar;
@@ -7840,14 +8024,116 @@ function tryInitGameCalendar({ autoRefresh = false } = {}) {
   }
 }
 
+let gameDailyTracker = null;
+function ensureGameDailyLoaded() {
+  if (gameDailyTracker) return gameDailyTracker;
+  const modPath = path.join(__dirname, 'game_daily_tracker.js');
+  if (!fs.existsSync(modPath)) return null;
+  try {
+    try { delete require.cache[require.resolve(modPath)]; } catch {}
+    const { createGameDailyTracker } = require(modPath);
+    gameDailyTracker = createGameDailyTracker({
+      stateFile: path.join(USER_ACCOUNTS_DIR, 'game-daily-tracker.json'),
+      gameCalendarConfigFile: path.join(USER_ACCOUNTS_DIR, 'game-calendar-config.json'),
+      gameCalendarService: gameCalendar,
+      log: (line) => log('game-daily ' + line),
+    });
+    emitGameDailyUpdateToWin();
+    return gameDailyTracker;
+  } catch (err) {
+    log('game-daily load failed: ' + ((err && err.message) || err));
+    gameDailyTracker = null;
+    return null;
+  }
+}
+function getGameDailyPayload() {
+  const gd = ensureGameDailyLoaded();
+  if (!gd) return { ok: false, installed: false };
+  return { ok: true, installed: true, daily: gd.getDailyStatus(), pass: gd.getPassSummary() };
+}
+function emitGameDailyUpdateToWin() {
+  if (win && !win.isDestroyed()) {
+    try { win.webContents.send('pet:game-daily-update', getGameDailyPayload()); } catch {}
+  }
+}
+ipcMain.handle('pet:game-daily-get', () => getGameDailyPayload());
+ipcMain.handle('pet:game-daily-toggle', (_e, gameId) => {
+  const gd = ensureGameDailyLoaded();
+  if (!gd) return { ok: false, installed: false };
+  const r = gd.toggleDone(gameId);
+  emitGameDailyUpdateToWin();
+  return { ...r, ...getGameDailyPayload() };
+});
+ipcMain.handle('pet:game-daily-all-done', () => {
+  const gd = ensureGameDailyLoaded();
+  if (!gd) return { ok: false, installed: false };
+  const r = gd.markDone('all', { done: true, by: 'manual' });
+  emitGameDailyUpdateToWin();
+  return { ...r, ...getGameDailyPayload() };
+});
+ipcMain.handle('pet:game-daily-mp', (_e, payload = {}) => {
+  const gd = ensureGameDailyLoaded();
+  if (!gd) return { ok: false, installed: false };
+  const r = gd.setMonthlyPass(payload.gameId, Number(payload.days) || 30, {
+    extend: Boolean(payload.extend),
+    billingCurrency: payload.billingCurrency || '',
+  });
+  emitGameDailyUpdateToWin();
+  return { ...r, ...getGameDailyPayload() };
+});
+ipcMain.handle('pet:game-daily-bp', (_e, payload = {}) => {
+  const gd = ensureGameDailyLoaded();
+  if (!gd) return { ok: false, installed: false };
+  const r = gd.setBattlePass(payload.gameId, {
+    endsOn: payload.endsOn || '',
+    daysLeft: payload.days != null ? Number(payload.days) : null,
+    purchased: payload.purchased !== false,
+    billingCurrency: payload.billingCurrency || '',
+  });
+  emitGameDailyUpdateToWin();
+  return { ...r, ...getGameDailyPayload() };
+});
+setTimeout(() => {
+  try {
+    const gd = ensureGameDailyLoaded();
+    if (!gd) return;
+    const res = gd.evaluateTrigger('pc_boot');
+    if (res && res.shouldNotify) {
+      if (res.voiceLine) { try { emitChatTurn(res.voiceLine); } catch {} }
+      pushMobileNotification({
+        event: 'gameCalendar',
+        title: '🎮 二游每日日课 & 月卡提醒',
+        body: res.cardText,
+        priority: 'normal',
+        barkCall: false,
+        replyMarkup: res.replyMarkup,
+      });
+    }
+  } catch {}
+}, 35_000).unref?.();
+setInterval(() => {
+  try {
+    if (!gameDailyTracker) return;
+    const act = activityMonitor && typeof activityMonitor.agentActivity === 'function' ? activityMonitor.agentActivity() : null;
+    const procName = act && (act.processName || act.app || act.label || '');
+    if (procName) {
+      const autoDone = gameDailyTracker.recordProcessTick([procName], 30);
+      if (autoDone && autoDone.length) emitGameDailyUpdateToWin();
+    }
+  } catch {}
+}, 30_000).unref?.();
+
 function teardownGameCalendar() {
   closeGameCalendarWindow();
   if (gameCalendar) {
     try { gameCalendar.stop(); } catch {}
     gameCalendar = null;
   }
+  gameDailyTracker = null;
   try { delete require.cache[require.resolve(path.join(__dirname, 'game_calendar.js'))]; } catch {}
+  try { delete require.cache[require.resolve(path.join(__dirname, 'game_daily_tracker.js'))]; } catch {}
   broadcastGameCalendarSnapshot(null);
+  emitGameDailyUpdateToWin();
 }
 
 function calcGameCalendarBounds(w = 470, h = 690) {
@@ -8269,6 +8555,11 @@ ipcMain.handle('pet:portfolio-guards-get', async (_event, forceFresh) => {
       : (Number.isFinite(curMetric) && r.armValue > 0 ? Math.max(0, Math.min(100, (curMetric / r.armValue) * 100)) : 0);
     return {
       id: r.id, symbol: r.symbol, name: r.name, mode: r.mode, state: r.state,
+      metricType: r.metricType || 'pct',
+      armValue: r.armValue,
+      floorValue: r.floorValue,
+      trailDrop: r.trailDrop,
+      effectiveFloor: floor,
       curText: fmtM(curMetric, r.metricType, r.currency),
       armText: fmtM(r.armValue, r.metricType, r.currency),
       floorText: fmtM(floor, r.metricType, r.currency),
@@ -8281,11 +8572,12 @@ ipcMain.handle('pet:profit-guard-add', async (_event, spec) => {
   if (!profitGuard) return { ok: false, error: 'addon-missing' };
   return profitGuard.addRule(spec || {});
 });
-ipcMain.handle('pet:profit-guard-action', async (_event, { action, id } = {}) => {
+ipcMain.handle('pet:profit-guard-action', async (_event, { action, id, patch } = {}) => {
   if (!profitGuard) return { ok: false };
   if (action === 'rearm') return profitGuard.rearmRule(id);
   if (action === 'pause') return profitGuard.pauseRule(id);
   if (action === 'del') return profitGuard.removeRule(id);
+  if (action === 'update') return profitGuard.updateRule(id, patch || {});
   if (action === 'test') {
     const ev = profitGuard.buildTestAlert(id);
     await dispatchUnifiedProfitGuardSellAlert(ev);

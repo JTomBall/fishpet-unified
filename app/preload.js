@@ -155,6 +155,17 @@ contextBridge.exposeInMainWorld('pet', {
     return () => { ipcRenderer.removeListener('pet:emotion-window-open', handler); };
   },
   dismissEmotionWindow: () => ipcRenderer.send('pet:emotion-window-dismissed'),
+  getPersonaCard: () => ipcRenderer.invoke('pet:persona-get'),
+  savePersonaCard: (payload) => ipcRenderer.invoke('pet:persona-save', payload),
+  addPersonaRule: (payload) => ipcRenderer.invoke('pet:persona-rule-add', payload),
+  removePersonaRule: (payload) => ipcRenderer.invoke('pet:persona-rule-remove', payload),
+  revisePersonaWithAi: (payload) => ipcRenderer.invoke('pet:persona-ai-revise', payload),
+  rollbackPersonaCard: (payload) => ipcRenderer.invoke('pet:persona-rollback', payload),
+  onPersonaUpdated: (cb) => {
+    const handler = (_e, snap) => { try { cb(snap); } catch {} };
+    ipcRenderer.on('pet:persona-updated', handler);
+    return () => { ipcRenderer.removeListener('pet:persona-updated', handler); };
+  },
   getAppleCaldav: () => ipcRenderer.invoke('pet:apple-caldav-get'),
   saveAppleCaldav: (patch) => ipcRenderer.invoke('pet:apple-caldav-save', patch),
   discoverAppleCaldav: (payload) => ipcRenderer.invoke('pet:apple-caldav-discover', payload),
@@ -184,7 +195,8 @@ contextBridge.exposeInMainWorld('pet', {
   testMarketAlert: () => ipcRenderer.invoke('pet:market-test-alert'),
   getPortfolioAndGuards: (forceFresh) => ipcRenderer.invoke('pet:portfolio-guards-get', Boolean(forceFresh)),
   addProfitGuardDesktop: (spec) => ipcRenderer.invoke('pet:profit-guard-add', spec),
-  actionProfitGuardDesktop: (action, id) => ipcRenderer.invoke('pet:profit-guard-action', { action, id }),
+  getPortfolioGuards: (forceFresh) => ipcRenderer.invoke('pet:portfolio-guards-get', Boolean(forceFresh)),
+  actionProfitGuardDesktop: (action, id, patch) => ipcRenderer.invoke('pet:profit-guard-action', { action, id, patch }),
   onMarketUpdate: (cb) => {
     const fn = (_e, snap) => { try { cb(snap); } catch {} };
     ipcRenderer.on('pet:market-update', fn);
@@ -224,6 +236,16 @@ contextBridge.exposeInMainWorld('pet', {
     const fn = (_e, payload) => { try { cb(payload); } catch {} };
     ipcRenderer.on('pet:game-cal-alert', fn);
     return () => { ipcRenderer.removeListener('pet:game-cal-alert', fn); };
+  },
+  getGameDaily: () => ipcRenderer.invoke('pet:game-daily-get'),
+  toggleGameDaily: (gameId) => ipcRenderer.invoke('pet:game-daily-toggle', gameId),
+  markAllGameDaily: () => ipcRenderer.invoke('pet:game-daily-all-done'),
+  setGameMonthlyPass: (payload) => ipcRenderer.invoke('pet:game-daily-mp', payload),
+  setGameBattlePass: (payload) => ipcRenderer.invoke('pet:game-daily-bp', payload),
+  onGameDailyUpdate: (cb) => {
+    const fn = (_e, payload) => { try { cb(payload); } catch {} };
+    ipcRenderer.on('pet:game-daily-update', fn);
+    return () => { ipcRenderer.removeListener('pet:game-daily-update', fn); };
   },
   getNewCloudAddons: () => ipcRenderer.invoke('pet:addons-new-unseen'),
   dismissNewCloudAddon: (id) => ipcRenderer.invoke('pet:addons-dismiss-new', id),

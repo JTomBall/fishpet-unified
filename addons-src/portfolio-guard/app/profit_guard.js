@@ -16,7 +16,7 @@
  *   2) 交易时段隔离（仅开盘交易中评估；午休/盘后/周末/节假日静默）
  *   3) 持久化状态机（WATCHING -> ARMED -> CONFIRM -> TRIGGERED，重启不丢最高点）
  *   4) 上膛高戒备加速巡检（存在 ARMED/CONFIRM 规则时自动 30 秒刷新目标标的）
- *   5) 面向未来 UFJ kabuステーション API 的标准执行提案钩子（executionProposal）
+ *   5) 面向外部券商接口的标准执行提案钩子（executionProposal）
  * =========================================================================== */
 'use strict';
 
@@ -344,7 +344,7 @@ class ProfitGuardService {
       mutedDay: '',
       createdAt: now,
       updatedAt: now,
-      autoSell: Boolean(opts.autoSell), // 预留给未来 UFJ kabuステーション 实盘授权
+      autoSell: Boolean(opts.autoSell), // 预留给未来外部实盘授权
     };
 
     // 若当前已有报价且已达到激活线，立即初始化当前读数（但不跳过正式交易时段判断，由 evaluate 决定是否当场上膛）
@@ -426,6 +426,66 @@ class ProfitGuardService {
       target.peakPrice = null;
     }
     target.updatedAt = now;
+    this._save();
+    this._syncFastPollTimer();
+    return { ok: true, rule: { ...target } };
+  }
+
+  updateRule(idOrQuery, patch = {}) {
+    const target = this._findRule(idOrQuery);
+    if (!target) return { ok: false, error: '未找到对应的锁盈哨兵' };
+
+    const nextMode = (patch.mode === 'trailing' || patch.mode === 'fixed') ? patch.mode : target.mode;
+    const nextMetricType = (patch.metricType === 'pct' || patch.metricType === 'pnl' || patch.metricType === 'price')
+      ? patch.metricType
+      : target.metricType;
+    const nextArm = patch.armValue !== undefined && patch.armValue !== null && Number.isFinite(Number(patch.armValue))
+      ? Number(Number(patch.armValue).toFixed(4))
+      : target.armValue;
+    let nextFloor = target.floorValue;
+    if (patch.floorValue !== undefined) {
+      nextFloor = (patch.floorValue === null || patch.floorValue === '')
+        ? null
+        : Number(Number(patch.floorValue).toFixed(4));
+    }
+    let nextTrail = target.trailDrop;
+    if (patch.trailDrop !== undefined && patch.trailDrop !== null && Number.isFinite(Number(patch.trailDrop))) {
+      nextTrail = Math.max(nextMetricType === 'pct' ? 0.1 : 1, Math.abs(Number(Number(patch.trailDrop).toFixed(4))));
+    }
+
+    const buf = defaultBufferFor(nextMetricType, nextArm);
+    if (nextMode === 'fixed') {
+      if (nextFloor == null || !Number.isFinite(nextFloor) || nextFloor >= nextArm) {
+        nextFloor = Number((nextArm - buf).toFixed(4));
+      }
+      nextTrail = null;
+    } else {
+      if (nextTrail == null || !Number.isFinite(nextTrail) || nextTrail <= 0) {
+        nextTrail = nextMetricType === 'pct' ? 1.5 : Number((buf * 3).toFixed(4));
+      }
+      if (nextFloor != null && Number.isFinite(nextFloor) && nextFloor > nextArm) {
+        nextFloor = Number((nextArm - nextTrail).toFixed(4));
+      }
+    }
+
+    target.mode = nextMode;
+    target.metricType = nextMetricType;
+    target.armValue = nextArm;
+    target.floorValue = nextFloor;
+    target.trailDrop = nextTrail;
+    target.breachCount = 0;
+    if (target.state === 'triggered') {
+      target.state = 'watching';
+      target.triggeredAt = 0;
+      target.peakMetric = null;
+      target.peakPrice = null;
+    } else if (target.state === 'armed' && Number.isFinite(target.lastMetric) && target.lastMetric < target.armValue) {
+      target.state = 'watching';
+      target.armedAt = 0;
+      target.peakMetric = null;
+      target.peakPrice = null;
+    }
+    target.updatedAt = Date.now();
     this._save();
     this._syncFastPollTimer();
     return { ok: true, rule: { ...target } };

@@ -7314,8 +7314,8 @@ function humanizeAssistantVoice(value, options = {}) {
   let text = typeof value === 'string' ? value : '';
   if (!text) return '';
   text = text
-    .replace(/\[\[(?:CAL_(?:UPDATE|DELETE|CREATE)|ROUTE_PLAN|LEDGER_ADD|REMIND_ADD|MAIL_ARCHIVE_EXEC)\b[^\]]*\]\]/gi, '')
-    .replace(/\[\[(?:CAL_(?:UPDATE|DELETE|CREATE)|ROUTE_PLAN|LEDGER_ADD|REMIND_ADD|MAIL_ARCHIVE_EXEC)\b[^\]]*$/gi, '')
+    .replace(/\[\[(?:CAL_(?:UPDATE|DELETE|CREATE)|ROUTE_PLAN|LEDGER_ADD|REMIND_ADD|MAIL_ARCHIVE_EXEC|RULE_ADD|RULE_DEL)\b[^\]]*\]\]/gi, '')
+    .replace(/\[\[(?:CAL_(?:UPDATE|DELETE|CREATE)|ROUTE_PLAN|LEDGER_ADD|REMIND_ADD|MAIL_ARCHIVE_EXEC|RULE_ADD|RULE_DEL)\b[^\]]*$/gi, '')
     .replace(/<[｜|\s]+DSML[｜|\s]+(?:function_)?calls\b[^>]*>[\s\S]*?<\/[｜|\s]+DSML[｜|\s]+(?:function_)?calls>/gi, '')
     .replace(/<[｜|\s]+DSML[｜|\s]+(?:function_)?calls\b[\s\S]*$/gi, '')
     .replace(/<[｜|\s]+DSML[｜|\s]+invoke\b[^>]*>[\s\S]*?<\/[｜|\s]+DSML[｜|\s]+invoke>/gi, '')
@@ -9683,8 +9683,8 @@ function syncEmotionDashboardState(openOverride) {
     : emotionDashboardOpen;
   if (emotionButtonEl) {
     emotionButtonEl.setAttribute('aria-expanded', emotionDashboardOpen ? 'true' : 'false');
-    emotionButtonEl.title = emotionDashboardOpen ? '关闭情绪系统' : '打开情绪系统';
-    emotionButtonEl.setAttribute('aria-label', emotionDashboardOpen ? '关闭情绪系统' : '打开情绪系统');
+    emotionButtonEl.title = emotionDashboardOpen ? '关闭人格卡调节窗口' : '打开人格卡与 DSH 自动修正窗口';
+    emotionButtonEl.setAttribute('aria-label', emotionDashboardOpen ? '关闭人格卡调节窗口' : '打开人格卡与 DSH 自动修正窗口');
   }
   if (emotionDashboardOpen) {
     setIgnore(false);
@@ -10529,7 +10529,7 @@ function holdSpeechBubbleForVoice(token, voicePromise) {
 
 function speakChatReply(text) {
   const cleaned = String(text || '')
-    .replace(/\[\[(?:CAL_(?:UPDATE|DELETE|CREATE)|ROUTE_PLAN|LEDGER_ADD|REMIND_ADD|MAIL_ARCHIVE_EXEC)\b[^\]]*\]\]/gi, '')
+    .replace(/\[\[(?:CAL_(?:UPDATE|DELETE|CREATE)|ROUTE_PLAN|LEDGER_ADD|REMIND_ADD|MAIL_ARCHIVE_EXEC|RULE_ADD|RULE_DEL)\b[^\]]*\]\]/gi, '')
     .replace(/<[｜|\s]+DSML[｜|\s]+(?:function_)?calls\b[^>]*>[\s\S]*?<\/[｜|\s]+DSML[｜|\s]+(?:function_)?calls>/gi, '')
     .replace(/<[｜|\s]+DSML[｜|\s]+(?:function_)?calls\b[\s\S]*$/gi, '')
     .replace(/<[｜|\s]+DSML[｜|\s]+invoke\b[^>]*>[\s\S]*?<\/[｜|\s]+DSML[｜|\s]+invoke>/gi, '')
@@ -12483,11 +12483,66 @@ function renderTodayPortfolioAndGuards(data) {
       });
       return b;
     };
+    const editForm = document.createElement('div');
+    editForm.style.cssText = 'display:none;flex-wrap:wrap;align-items:center;gap:5px;margin-top:6px;padding-top:6px;border-top:1px dashed rgba(100,116,139,.25);font-size:11px;';
+    const modeSel = document.createElement('select');
+    modeSel.style.cssText = 'padding:2px 5px;border-radius:6px;border:1px solid rgba(100,116,139,.3);font-size:11px;background:#fff;color:#1e293b';
+    modeSel.innerHTML = '<option value="trailing">追踪回撤</option><option value="fixed">固定保护</option>';
+    modeSel.value = g.mode === 'fixed' ? 'fixed' : 'trailing';
+    const lblArm = document.createElement('span');
+    lblArm.textContent = '激活:';
+    const armIn = document.createElement('input');
+    armIn.type = 'number';
+    armIn.step = '0.1';
+    armIn.value = g.armValue != null ? g.armValue : '';
+    armIn.style.cssText = 'width:52px;padding:2px 4px;border-radius:6px;border:1px solid rgba(100,116,139,.3);font-size:11px';
+    const lblSec = document.createElement('span');
+    lblSec.textContent = modeSel.value === 'fixed' ? '保护:' : '回撤:';
+    const secIn = document.createElement('input');
+    secIn.type = 'number';
+    secIn.step = '0.1';
+    secIn.value = modeSel.value === 'fixed' ? (g.floorValue != null ? g.floorValue : '') : (g.trailDrop != null ? g.trailDrop : '');
+    secIn.style.cssText = 'width:52px;padding:2px 4px;border-radius:6px;border:1px solid rgba(100,116,139,.3);font-size:11px';
+    modeSel.addEventListener('change', () => {
+      lblSec.textContent = modeSel.value === 'fixed' ? '保护:' : '回撤:';
+    });
+    const saveBtn = document.createElement('button');
+    saveBtn.type = 'button';
+    saveBtn.className = 'mkt-mini-btn';
+    saveBtn.textContent = '💾 保存';
+    saveBtn.addEventListener('click', async () => {
+      if (!window.pet || typeof window.pet.actionProfitGuardDesktop !== 'function') return;
+      const patch = { mode: modeSel.value, armValue: Number(armIn.value) };
+      if (modeSel.value === 'fixed') patch.floorValue = Number(secIn.value);
+      else patch.trailDrop = Number(secIn.value);
+      saveBtn.disabled = true;
+      try {
+        await window.pet.actionProfitGuardDesktop('update', g.id, patch);
+        refreshPortfolioAndGuardsUi(false);
+      } finally { saveBtn.disabled = false; }
+    });
+    const cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'mkt-mini-btn';
+    cancelBtn.textContent = '取消';
+    cancelBtn.addEventListener('click', () => { editForm.style.display = 'none'; });
+    editForm.append(modeSel, lblArm, armIn, lblSec, secIn, saveBtn, cancelBtn);
+
+    const editBtn = document.createElement('button');
+    editBtn.type = 'button';
+    editBtn.className = 'mkt-mini-btn';
+    editBtn.textContent = '✏️ 改数值';
+    editBtn.addEventListener('click', () => {
+      editForm.style.display = editForm.style.display === 'flex' ? 'none' : 'flex';
+    });
+
+    acts.appendChild(editBtn);
     acts.appendChild(mkBtn(g.state === 'paused' ? '▶ 恢复' : '🔄 重防', 'rearm'));
     if (g.state !== 'paused') acts.appendChild(mkBtn('⏸ 暂停', 'pause'));
     acts.appendChild(mkBtn('🚨 演练', 'test'));
     acts.appendChild(mkBtn('🗑 删', 'del'));
     box.appendChild(acts);
+    box.appendChild(editForm);
     grdHost.appendChild(box);
   }
 }
@@ -13064,6 +13119,116 @@ if (document.readyState === 'loading') {
       }
     });
   }
+
+  // ── 今日分页：二游每日日课 & 月卡/战令卡片（随 game-calendar 云端模块显隐）──
+  function renderTodayGameDailyCard(payload) {
+    const gdCard = document.getElementById('tdGameDailyCard');
+    const chipsEl = document.getElementById('tdGdChips');
+    const progEl = document.getElementById('tdGdProg');
+    const passStrip = document.getElementById('tdGdPassStrip');
+    const gameSel = document.getElementById('tdGdGameSel');
+    if (!gdCard) return;
+    if (!payload || !payload.installed || !payload.daily) {
+      gdCard.hidden = true;
+      return;
+    }
+    gdCard.hidden = false;
+    if (!chipsEl) return;
+    const d = payload.daily;
+    const pass = payload.pass || { mpList: [], bpList: [], alerts: [] };
+    if (progEl) {
+      progEl.textContent = `已清 ${d.doneCount}/${d.totalCount} 款${d.allDone ? ' 🎉' : ''}`;
+      progEl.style.color = d.allDone ? '#059669' : '#2563eb';
+    }
+    if (!d.games || !d.games.length) {
+      chipsEl.innerHTML = '<em style="grid-column:1/-1;font-size:10.5px;color:#64748b">二游日历卡片尚未勾选游戏</em>';
+    } else {
+      chipsEl.innerHTML = '';
+      for (const g of d.games) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'gd-chip' + (g.done ? ' is-done' : '');
+        const shortName = String(g.name || g.id).replace(/^崩坏：|^重返未来：|^少女前线2：|^明日方舟：/, '');
+        const tag = g.done && g.by === 'auto-proc' ? '🤖' : (g.billingRegion !== 'cn' ? g.billingCurrency : '');
+        btn.title = `${g.name}（${g.done ? '已完成 · 点击取消' : '未完成 · 点击打卡'}）`;
+        btn.innerHTML = `<span>${g.done ? '✅' : '⬜'}</span><span class="gd-name"></span>${tag ? `<span class="gd-tag">${tag}</span>` : ''}`;
+        btn.querySelector('.gd-name').textContent = shortName;
+        btn.addEventListener('click', async () => {
+          if (!window.pet || typeof window.pet.toggleGameDaily !== 'function') return;
+          btn.disabled = true;
+          try { renderTodayGameDailyCard(await window.pet.toggleGameDaily(g.id)); } finally { btn.disabled = false; }
+        });
+        chipsEl.appendChild(btn);
+      }
+    }
+    if (gameSel) {
+      const prevVal = gameSel.value;
+      const opts = [...(d.games || []), { id: 'silverpalace', name: '白银之城(国际服)' }];
+      const seen = new Set();
+      gameSel.innerHTML = '';
+      for (const g of opts) {
+        if (!g || !g.id || seen.has(g.id)) continue;
+        seen.add(g.id);
+        const o = document.createElement('option');
+        o.value = g.id;
+        o.textContent = String(g.name || g.id).replace(/^崩坏：|^重返未来：|^少女前线2：|^明日方舟：/, '');
+        gameSel.appendChild(o);
+      }
+      if (prevVal && seen.has(prevVal)) gameSel.value = prevVal;
+    }
+    if (passStrip) {
+      const rows = [];
+      for (const m of (pass.mpList || []).slice(0, 4)) {
+        const icon = m.remainingDays <= 3 ? '🟠' : '🌙';
+        rows.push(`<div class="gd-pass-row"><span>${icon} ${m.gameName} 月卡 · 剩 ${m.remainingDays} 天 (${m.billingCurrency})</span><button type="button" class="mkt-mini-btn" data-mp-ext="${m.gameId}">+30天</button></div>`);
+      }
+      for (const b of (pass.bpList || []).slice(0, 3)) {
+        const icon = b.remainingDays <= 5 ? '🟠' : '🎫';
+        rows.push(`<div class="gd-pass-row"><span>${icon} ${b.gameName} 战令 · 剩 ${b.remainingDays} 天 (${b.endsOn})</span></div>`);
+      }
+      if (rows.length) {
+        passStrip.hidden = false;
+        passStrip.innerHTML = rows.join('');
+        passStrip.querySelectorAll('[data-mp-ext]').forEach((btn) => {
+          btn.addEventListener('click', async () => {
+            const gid = btn.getAttribute('data-mp-ext');
+            if (!gid || !window.pet || typeof window.pet.setGameMonthlyPass !== 'function') return;
+            renderTodayGameDailyCard(await window.pet.setGameMonthlyPass({ gameId: gid, days: 30, extend: true }));
+          });
+        });
+      } else {
+        passStrip.hidden = true;
+        passStrip.innerHTML = '';
+      }
+    }
+  }
+  const refreshTodayGameDailyCard = () => {
+    if (window.pet && typeof window.pet.getGameDaily === 'function') {
+      window.pet.getGameDaily().then(renderTodayGameDailyCard).catch(() => {});
+    }
+  };
+  const gdAllBtn = document.getElementById('tdGdAllDoneBtn');
+  if (gdAllBtn) gdAllBtn.addEventListener('click', async () => {
+    if (window.pet && typeof window.pet.markAllGameDaily === 'function') renderTodayGameDailyCard(await window.pet.markAllGameDaily());
+  });
+  const gdPassToggleBtn = document.getElementById('tdGdPassToggleBtn');
+  const gdPassForm = document.getElementById('tdGdPassForm');
+  if (gdPassToggleBtn && gdPassForm) gdPassToggleBtn.addEventListener('click', () => gdPassForm.classList.toggle('open'));
+  const gdPassSaveBtn = document.getElementById('tdGdPassSaveBtn');
+  if (gdPassSaveBtn) gdPassSaveBtn.addEventListener('click', async () => {
+    const gid = document.getElementById('tdGdGameSel')?.value || '';
+    const kind = document.getElementById('tdGdKindSel')?.value || 'mp';
+    const days = Number(document.getElementById('tdGdDaysIn')?.value || 30) || 30;
+    if (!gid || !window.pet) return;
+    const next = kind === 'bp'
+      ? await window.pet.setGameBattlePass({ gameId: gid, days })
+      : await window.pet.setGameMonthlyPass({ gameId: gid, days });
+    renderTodayGameDailyCard(next);
+    if (gdPassForm) gdPassForm.classList.remove('open');
+  });
+  if (window.pet && typeof window.pet.onGameDailyUpdate === 'function') window.pet.onGameDailyUpdate(renderTodayGameDailyCard);
+  if (window.pet && typeof window.pet.onGameCalendarUpdate === 'function') window.pet.onGameCalendarUpdate(refreshTodayGameDailyCard);
+  refreshTodayGameDailyCard();
 
   // 更新后新云端模块实装推送卡片（聊天区内联交互 + 桌宠轻气泡，用户自主决定是否实装）
   let announcedAddonIds = new Set();

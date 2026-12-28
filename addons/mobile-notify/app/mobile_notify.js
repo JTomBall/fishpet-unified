@@ -736,6 +736,8 @@ class MobileNotifier {
             { command: 'ritual_post', description: '立即演练一份收盘盈亏复盘卡' },
             { command: 'scan', description: '生活单据拍照一键识别入日历/提醒（云端模块）' },
             { command: 'game', description: '二游更新日历与维护倒计时' },
+            { command: 'daily', description: '二游每日日课打卡（与二游日历同步）' },
+            { command: 'pass', description: '小月卡与大月卡/战令到期追踪' },
             { command: 'today', description: '查看今日日程与待办提醒' },
             { command: 'cal', description: '查看近7天日程或新建（/cal add 明天 14:30 标题）' },
             { command: 'mail', description: '多邮箱 IMAP 管家状态（/mail_digest /mail_clean /mail_setup）' },
@@ -993,9 +995,9 @@ class MobileNotifier {
         : ('大肥鱼远程助手在线！\n'
           + '📋 简报与信息：/brief 综合简报；/weather [城市] 天气预报；/search 关键词 联网速查\n'
           + '📊 股市行情：/market [代码|add|del|unmute] 查/管自选与单股行情（含休市盘前盘后与强制刷新）\n'
-          + '📅 日程与出行：/today /cal [add 日期时间 标题] 查写日程；/route 起点 到 终点 [时间/几点前到] 路线规划；/game 二游日历；/scan 拍照单据入日历\n'
+          + '📅 日程与出行：/today /cal [add 日期时间 标题] 查写日程；/route 起点 到 终点 [时间/几点前到] 路线规划；/game 二游日历；/daily /pass 二游日课与月卡战令；/scan 拍照单据入日历\n'
           + '✉️ 邮箱与快递：/mail [/mail_digest 定时汇总 /mail_clean /mail_setup] 全邮箱 IMAP 自动已读归档；/pkg [/pkg_add /pkg_refresh /pkg_done] 快递追踪\n'
-          + '💳 双银行记账对账：/ledger [/ledger_mufg /ledger_smbc /ledger_set /ledger_find /ledger_bills] 多银行分账、邮件 0-Token 自动记账、直传银行明细 PDF 自动平账（云端模块）\n'
+          + '💳 双银行记账对账：/ledger [/ledger_mufg /ledger_smbc /ledger_set /ledger_find /ledger_bills] 多银行分账、邮件 0-Token 自动记账、直传银行 PDF 或 PayPay CSV 自动去重平账（云端模块）\n'
           + '💰 额度与提醒：/balance 查 DeepSeek/DSH 实时余额与一键充值；/remind 18:30 买牛奶；/reminders 查看/取消\n'
           + '📦 备份保险箱：发图片/文件自动备份到电脑；/backup 文本；/backups 列表；/find 关键词 找回\n'
           + '🖥 电脑与排错：/status 温度硬件；/screen 截屏；/uac 查授权；/notify 切推送；/logs 查日志；/say 说话\n'
