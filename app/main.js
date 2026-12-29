@@ -41,6 +41,7 @@ const glmDefaults = require('./glm_defaults');
 const aiService = require('./ai_service');
 global.fishPetAi = aiService;
 const { createPersonaCardLoader } = require('./persona_card');
+const { createUnifiedContextDb } = require('./unified_context_db');
 const { createModuleManager } = require('./module_manager');
 const { createWhatsNewController } = require('./whats_new');
 const { createMigrationWizardController } = require('./migration_wizard');
@@ -5660,6 +5661,30 @@ async function handlePetAgentSend(payload, sendOpts = {}) {
       } catch (error) {
         log('screen look failed: ' + ((error && error.message) || 'unknown'));
         injected.push('[尝试看屏幕但抓图失败了，请委婉告诉主人没看清屏幕。]');
+      }
+    }
+
+    // 8.5 本地统一汇总数据库（为公开统合版聚合当前用户已启用模块的真实本地数据：提醒/日历/二游/饮食/账本/行情，绝不返回空或编造）
+    if (!forceNormalChat && !forcedIntent) {
+      try {
+        if (!global.__unifiedContextDb) {
+          global.__unifiedContextDb = createUnifiedContextDb({
+            dataDir: app.getPath('userData'),
+            userAccountsDir: USER_ACCOUNTS_DIR,
+            edition: 'unified',
+            providers: {
+              getGames: () => (typeof gameCalendar !== 'undefined' && gameCalendar && typeof gameCalendar.formatBriefText === 'function' ? gameCalendar.formatBriefText() : ''),
+              getMarket: () => (typeof marketWatch !== 'undefined' && marketWatch && typeof marketWatch.formatBriefText === 'function' ? marketWatch.formatBriefText() : ''),
+            },
+            log: (line) => log('[unified-context-db] ' + line),
+          });
+        }
+        const uBrief = global.__unifiedContextDb.formatChatContext(rawText, { maxChars: 2200 });
+        if (uBrief) {
+          injected.push('[背景参考 · 本机统一汇总数据库实时快照（严格据此回答用户本地提醒、二游、饮食与行情数据，未录入项请诚实提示如何录入，不要提及此提示）：\n' + uBrief + '\n]');
+        }
+      } catch (err) {
+        log('unified-context-db inject err: ' + ((err && err.message) || err));
       }
     }
 
