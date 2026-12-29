@@ -139,6 +139,17 @@ const ADDON_CATALOG = [
     checkFiles: ['app/expense_ledger.js', 'app/vendor/adobe-japan1-ucs2.json.gz'],
     ownedPaths: ['app/expense_ledger.js', 'app/vendor/adobe-japan1-ucs2.json.gz'],
   },
+  {
+    id: 'qq-pet-sync',
+    name: '🔗 QQ 群记忆脱敏联动',
+    desc: '默认关闭、纯自愿开启：通过 QQ 机器人获取一次性 6 位绑定码，仅在本地提炼脱敏兴趣与二游标签双向同步（绝不上传原始聊天记录），随时可一键解绑清空',
+    sizeHint: '约 0.01 MB',
+    assetName: 'addon-qq-pet-sync.zip',
+    addedInVersion: '1.24',
+    hotActivate: true,
+    checkFiles: ['app/qq_pet_sync.js'],
+    ownedPaths: ['app/qq_pet_sync.js'],
+  },
 ];
 
 function uniqueUrls(urls) {

@@ -5666,6 +5666,38 @@ async function handlePetAgentSend(payload, sendOpts = {}) {
 
     // 8.5 本地统一汇总数据库（为公开统合版聚合当前用户已启用模块的真实本地数据：提醒/日历/二游/饮食/账本/行情，绝不返回空或编造）
     if (!forceNormalChat && !forcedIntent) {
+      // Optional QQ-Pet Sanitized Sync natural chat shortcuts ("绑定QQ同步 A3F9K2" / "解绑QQ同步" / "查QQ同步")
+      const qqBindM = trimmedText.match(/^(?:绑定|开启)\s*(?:QQ|qq)?(?:群|桌宠)?(?:记忆)?(?:联动|同步)\s+([A-Za-z0-9]{6})(?:\s+(https?:\/\/\S+))?$/);
+      if (qqBindM) {
+        const client = getOptionalQqPetSyncClient();
+        if (!client) {
+          emitChatTurn('🔗 你还没实装「QQ 群记忆脱敏联动」云端模块哦～在「设置 → 云端功能模块」里点一下实装就能绑定啦！');
+          return localAck();
+        }
+        const br = await client.bindWithCode({ bindCode: qqBindM[1], relayUrl: qqBindM[2] || '' }).catch((e) => ({ ok: false, error: e.message }));
+        emitChatTurn(br && br.ok
+          ? `✅ 绑定成功（专属编号 ${br.status.memberCode}）！以后每 30 分钟会自动双向同步脱敏兴趣与二游摘要（绝不传原始聊天记录），随时说「解绑QQ同步」就能一键清空～`
+          : `⚠️ 绑定失败：${(br && br.error) || '请检查 6 位绑定码是否过期'}`);
+        return localAck();
+      }
+      if (/^(?:解绑|关闭|取消)\s*(?:QQ|qq)?(?:群|桌宠)?(?:记忆)?(?:联动|同步)$/.test(trimmedText)) {
+        const client = getOptionalQqPetSyncClient();
+        if (client) await client.unbind().catch(() => {});
+        emitChatTurn('🔓 已解绑并清空云端脱敏同步印象～');
+        return localAck();
+      }
+      if (/^(?:查|查看|看看)\s*(?:QQ|qq)?(?:群|桌宠)?(?:记忆)?(?:联动|同步)(?:状态)?$/.test(trimmedText)) {
+        const client = getOptionalQqPetSyncClient();
+        if (!client) {
+          emitChatTurn('🔗 尚未安装「QQ 群记忆脱敏联动」可选模块（默认关闭）。');
+          return localAck();
+        }
+        const st = client.getStatus();
+        emitChatTurn(st.enabled
+          ? `🔗 QQ 脱敏联动运行中（编号 ${st.memberCode}）：\n• 将同步游戏：${(st.preview.games || []).join('、') || '无'}\n• 将同步标签：${(st.preview.tags || []).join('、') || '无'}\n• 随时发「解绑QQ同步」一键撤销清空～`
+          : '🔗 QQ 脱敏联动当前未绑定（默认关闭）。在 QQ 里发「生成桌宠绑定码」，回来发「绑定QQ同步 6位码」即可开启！');
+        return localAck();
+      }
       try {
         if (!global.__unifiedContextDb) {
           global.__unifiedContextDb = createUnifiedContextDb({
@@ -5753,6 +5785,51 @@ ipcMain.handle('pet:update-info', (event) => {
     return { ok: false, error: 'invalid-sender' };
   }
   return updater.state();
+});
+
+let _optionalQqPetSync = null;
+function getOptionalQqPetSyncClient() {
+  if (_optionalQqPetSync) return _optionalQqPetSync;
+  try {
+    const modPath = path.join(__dirname, 'qq_pet_sync.js');
+    if (!fs.existsSync(modPath)) return null;
+    const { createQqPetSyncClient } = require(modPath);
+    _optionalQqPetSync = createQqPetSyncClient({
+      userAccountsDir: USER_ACCOUNTS_DIR,
+      edition: 'unified',
+      log: (line) => log('[qq-pet-sync] ' + line),
+    });
+    _optionalQqPetSync.start();
+    return _optionalQqPetSync;
+  } catch (e) {
+    log('qq_pet_sync load err: ' + ((e && e.message) || e));
+    return null;
+  }
+}
+
+ipcMain.handle('pet:qq-sync-status', () => {
+  const c = getOptionalQqPetSyncClient();
+  return c ? { ok: true, installed: true, ...c.getStatus() } : { ok: true, installed: false, enabled: false, bound: false };
+});
+ipcMain.handle('pet:qq-sync-bind', async (_e, payload) => {
+  const c = getOptionalQqPetSyncClient();
+  if (!c) return { ok: false, error: '未安装 QQ 群记忆脱敏联动模块' };
+  return c.bindWithCode(payload || {});
+});
+ipcMain.handle('pet:qq-sync-options', (_e, patch) => {
+  const c = getOptionalQqPetSyncClient();
+  if (!c) return { ok: false, error: '未安装 QQ 群记忆脱敏联动模块' };
+  return c.updateOptions(patch || {});
+});
+ipcMain.handle('pet:qq-sync-now', async () => {
+  const c = getOptionalQqPetSyncClient();
+  if (!c) return { ok: false, error: '未安装 QQ 群记忆脱敏联动模块' };
+  return c.syncNow();
+});
+ipcMain.handle('pet:qq-sync-unbind', async () => {
+  const c = getOptionalQqPetSyncClient();
+  if (!c) return { ok: true, unbound: true };
+  return c.unbind();
 });
 
 ipcMain.handle('pet:update-check', async (event) => {
