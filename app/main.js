@@ -155,17 +155,79 @@ const { createMarketWatchService } = require('./market_watch');
 const { createDeepSeekBalanceService } = require('./deepseek_balance');
 const { createTelegramBotExt } = require('./telegram_bot_ext');
 
+function migrateLegacyUserDataIfNeeded(targetDir, appDataRoot) {
+  try {
+    const marker = path.join(targetDir, '.legacy-migrated.json');
+    const targetPrefs = path.join(targetDir, 'pet-prefs.json');
+    if (fs.existsSync(marker) || fs.existsSync(targetPrefs)) return;
+
+    const candidates = ['FishPet-GLM', 'glm-fishpet', 'fishpet-glm', 'fishpet', 'FishPet']
+      .map((name) => path.join(appDataRoot, name))
+      .filter((dir) => path.resolve(dir).toLowerCase() !== path.resolve(targetDir).toLowerCase() && fs.existsSync(dir));
+    if (!candidates.length) return;
+
+    const scoreDir = (dir) => {
+      let bestMtime = 0;
+      const probes = ['pet-prefs.json', 'agent-bridge.json', 'pet-reminders.json', 'user-accounts', 'persona', 'glm-sessions.json'];
+      for (const p of probes) {
+        try {
+          const st = fs.statSync(path.join(dir, p));
+          if (st.mtimeMs > bestMtime) bestMtime = st.mtimeMs;
+        } catch {}
+      }
+      return bestMtime;
+    };
+
+    const ranked = candidates
+      .map((dir) => ({ dir, mtime: scoreDir(dir) }))
+      .filter((x) => x.mtime > 0)
+      .sort((a, b) => b.mtime - a.mtime);
+    if (!ranked.length) return;
+
+    const srcDir = ranked[0].dir;
+    fs.mkdirSync(targetDir, { recursive: true });
+    const SKIP_ENTRIES = new Set([
+      'Cache', 'Code Cache', 'GPUCache', 'DawnCache', 'DawnGraphiteCache', 'DawnWebGPUCache',
+      'Crashpad', 'blob_storage', 'Network', 'Session Storage', 'Shared Dictionary',
+      'pet-boot.log', 'pet-boot.log.old', 'SingletonLock', 'SingletonSocket', 'SingletonCookie', 'lockfile',
+    ]);
+    const copied = [];
+    for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+      if (SKIP_ENTRIES.has(entry.name)) continue;
+      if (/\.log(\.old)?$/i.test(entry.name)) continue;
+      const from = path.join(srcDir, entry.name);
+      const to = path.join(targetDir, entry.name);
+      if (fs.existsSync(to)) continue;
+      try {
+        fs.cpSync(from, to, { recursive: true, force: false, errorOnExist: false });
+        copied.push(entry.name);
+      } catch {}
+    }
+    fs.writeFileSync(marker, JSON.stringify({
+      version: 1,
+      migratedAt: new Date().toISOString(),
+      sourceDir: srcDir,
+      copied,
+    }, null, 2) + '\n', 'utf8');
+  } catch {}
+}
+
 const INSTALL_ROOT_NAME = path.basename(path.resolve(__dirname, '..'));
 if (process.env.PET_USER_DATA) {
   app.setPath('userData', path.resolve(process.env.PET_USER_DATA));
 } else {
-  // Preserve legacy userData for migrated GLM / PUB users; isolate fresh Unified installs.
+  // Preserve legacy userData for migrated GLM / PUB users; auto-copy legacy data on fresh Unified installs.
+  const appDataRoot = app.getPath('appData');
   const profile = /^FishPet-GLM$/i.test(INSTALL_ROOT_NAME)
     ? 'FishPet-GLM'
     : /^FishPet$/i.test(INSTALL_ROOT_NAME)
       ? 'fishpet'
       : 'FishPet-Unified';
-  app.setPath('userData', path.join(app.getPath('appData'), profile));
+  const targetUserData = path.join(appDataRoot, profile);
+  if (profile === 'FishPet-Unified') {
+    migrateLegacyUserDataIfNeeded(targetUserData, appDataRoot);
+  }
+  app.setPath('userData', targetUserData);
 }
 // 桌宠是全屏透明置顶窗口，GPU 合成曾经抢走视频播放器的 overlay 层，
 // 导致看视频时一点桌宠画面就变黑 —— 所以以前是直接 disableHardwareAcceleration()。
