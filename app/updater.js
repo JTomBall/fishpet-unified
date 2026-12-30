@@ -548,6 +548,8 @@ function createUpdater(options = {}) {
   const log = typeof options.log === 'function' ? options.log : () => {};
   const notify = typeof options.notify === 'function' ? options.notify : () => {};
   const relaunch = typeof options.relaunch === 'function' ? options.relaunch : () => {};
+  const beforeApply = typeof options.beforeApply === 'function' ? options.beforeApply : null;
+  const onApplyFailed = typeof options.onApplyFailed === 'function' ? options.onApplyFailed : null;
   const workRoot = path.join(
     process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'),
     'FishPet-Updates',
@@ -644,20 +646,34 @@ function createUpdater(options = {}) {
     }
   }
 
-  // 解压补丁到 app/ 目录（覆盖同名文件）
+  // 解压补丁到 app/ 目录（跳过未变动二进制 + 释放占用子进程 + 失败自动回滚）
   async function applyPatchFile(patchPath) {
     const appDir = path.join(installDir, 'app');
     const powershell = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-    const escape = (value) => String(value).replace(/\x27/g, "\x27\x27");
-    const script = "Expand-Archive -LiteralPath \x27" + escape(patchPath) +
-      "\x27 -DestinationPath \x27" + escape(appDir) + "\x27 -Force";
+    const helperPath = path.join(__dirname, 'apply-patch.ps1');
+    const args = fs.existsSync(helperPath)
+      ? ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', helperPath, '-Zip', patchPath, '-AppDir', appDir]
+      : [
+          '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+          '-Command',
+          "Expand-Archive -LiteralPath '" + String(patchPath).replace(/'/g, "''") +
+            "' -DestinationPath '" + String(appDir).replace(/'/g, "''") + "' -Force",
+        ];
     return new Promise((resolve) => {
       try {
-        const child = spawn(powershell, [
-          '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-          '-Command', script,
-        ], { windowsHide: true });
-        child.on('exit', (code) => resolve(code === 0));
+        const child = spawn(powershell, args, { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
+        let errBuf = '';
+        if (child.stderr) {
+          child.stderr.on('data', (chunk) => {
+            if (errBuf.length < 1024) errBuf += String(chunk || '');
+          });
+        }
+        child.on('exit', (code) => {
+          if (code === 0) return resolve(true);
+          const detail = errBuf.replace(/\s+/g, ' ').trim();
+          if (detail) log('patch apply stderr: ' + detail);
+          resolve(false);
+        });
         child.on('error', () => resolve(false));
       } catch {
         resolve(false);
@@ -693,7 +709,13 @@ function createUpdater(options = {}) {
         });
         if (patched.ok) {
           send('preparing', { percent: 100, downloading: false, patch: true });
+          if (beforeApply) {
+            try { await beforeApply(); } catch (e) { log('update beforeApply err: ' + ((e && e.message) || e)); }
+          }
           const applied = await applyPatchFile(patched.path);
+          if (!applied && onApplyFailed) {
+            try { await onApplyFailed(); } catch {}
+          }
           if (applied) {
             log('patch applied, relaunching');
             send('ready', { patch: true });
