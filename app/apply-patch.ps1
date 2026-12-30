@@ -91,10 +91,14 @@ function Copy-WithRetry([string]$src, [string]$dst, [string]$appRoot) {
 try {
   Remove-StaleAsideFiles $root
   Expand-Archive -LiteralPath $Zip -DestinationPath $stage
-  $files=@(Get-ChildItem -LiteralPath $stage -Recurse -Force -File | Sort-Object @{Expression={$_.FullName -eq (Join-Path $stage 'package.json')}},FullName)
+  $stageRoot = $stage
+  if (-not [IO.File]::Exists((Join-Path $stage 'package.json')) -and [IO.File]::Exists((Join-Path $stage 'app\package.json'))) {
+    $stageRoot = Join-Path $stage 'app'
+  }
+  $files=@(Get-ChildItem -LiteralPath $stageRoot -Recurse -Force -File | Sort-Object @{Expression={$_.FullName -eq (Join-Path $stageRoot 'package.json')}},FullName)
   $helpersStopped = $false
   foreach($file in $files){
-    $rel=$file.FullName.Substring($stage.Length+1)
+    $rel=$file.FullName.Substring($stageRoot.Length+1)
     $dest=Join-Path $root $rel
     $parent=Split-Path $dest -Parent
     for($candidate=$dest;$candidate -ne $root;$candidate=Split-Path $candidate -Parent){
