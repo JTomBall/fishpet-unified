@@ -1,3 +1,11 @@
+# 2026.12.31（v1.26 修复启动期 DeepSeek 余额模块崩溃 + 接口全量兼容加固）
+
+- **🚑 紧急修复统合版启动必崩缺陷（`UNCAUGHT TypeError: createDeepSeekBalanceService is not a function`）**：
+  - 修复 `app/deepseek_balance.js` 未导出 `createDeepSeekBalanceService` 别名导致 `app/main.js` 顶层初始化阶段抛出未捕获异常并阻塞启动与单实例锁的问题；
+  - 补齐 `app/deepseek_balance.js` 与 `app/main.js` / `app/telegram_bot_ext.js` 的全部 4 处接口兼容：`dataFile` 配置路径别名、`getExternalApiKey` 自动复用自定义 DeepSeek Key 兜底、`saveConfig()` 持久化方法、`buildBalanceReplyMarkup()` 按钮方法及 `dsb:toggle` 回调支持，并移除统合版不存在的私有按钮。
+- **🧪 模拟本地存量用户数据全链路沙盒验证**：
+  - 在隔离沙盒中模拟旧版（`FishPet-GLM`）存量偏好、位置、提醒、聊天记录、人格卡与 `deepseek-balance.json`，验证老版本无损自动迁移、冷启动零未捕获异常、本地 HTTP 服务就绪、重启复载与优雅退出全程通过。
+
 # 2026.12.31（v1.25 永久根治一键热更新文件锁与补丁结构修复 + QQ 同步隐私脱敏强化）
 
 - **🛡️ 永久根治一键热更新文件锁与解压失败（新增 `app/apply-patch.ps1`，升级 `app/updater.js` + `app/main.js`）**：

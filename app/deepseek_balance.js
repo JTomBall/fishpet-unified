@@ -36,9 +36,10 @@ function writeJsonSafe(filePath, obj) {
 }
 
 function createDeepSeekBalance(options = {}) {
-  const configFile = String(options.configFile || '').trim();
+  const configFile = String(options.configFile || options.dataFile || '').trim();
+  const getExternalApiKey = typeof options.getExternalApiKey === 'function' ? options.getExternalApiKey : null;
   const log = typeof options.log === 'function' ? options.log : () => {};
-  const hostLabel = String(options.hostLabel || '主力电脑');
+  const hostLabel = String(options.hostLabel || '本机');
   const pollIntervalMs = Math.max(5 * 60 * 1000, Number(options.pollIntervalMs) || 30 * 60 * 1000);
 
   let state = {
@@ -52,8 +53,20 @@ function createDeepSeekBalance(options = {}) {
     lastBalance: null,
   };
 
+  let bootTimer = null;
   let pollTimer = null;
   let onLowAlertCb = null;
+
+  function resolveApiKey() {
+    if (state.apiKey && state.apiKey.startsWith('sk-')) return state.apiKey;
+    if (getExternalApiKey) {
+      try {
+        const ext = String(getExternalApiKey() || '').trim();
+        if (ext && ext.startsWith('sk-')) return ext;
+      } catch {}
+    }
+    return '';
+  }
 
   function load() {
     if (!configFile) return;
@@ -82,7 +95,25 @@ function createDeepSeekBalance(options = {}) {
 
   function isConfigured() {
     load();
-    return Boolean(state.apiKey && state.apiKey.startsWith('sk-'));
+    return Boolean(resolveApiKey());
+  }
+
+  function saveConfig(patch = {}) {
+    load();
+    if (patch && typeof patch === 'object') {
+      if (typeof patch.apiKey === 'string') state.apiKey = patch.apiKey.trim();
+      if (patch.lowThresholdCny !== undefined && Number.isFinite(Number(patch.lowThresholdCny))) {
+        const num = Math.max(0, Math.min(10000, Number(patch.lowThresholdCny)));
+        state.lowThresholdCny = Math.round(num * 100) / 100;
+        state.lastAlertedLow = false;
+      }
+      if (typeof patch.alertEnabled === 'boolean') state.alertEnabled = patch.alertEnabled;
+      if (patch.cooldownHours !== undefined && Number.isFinite(Number(patch.cooldownHours))) {
+        state.cooldownHours = Math.max(1, Number(patch.cooldownHours));
+      }
+    }
+    save();
+    return { ...state };
   }
 
   function setAlertEnabled(on) {
@@ -105,17 +136,18 @@ function createDeepSeekBalance(options = {}) {
 
   async function fetchBalance() {
     load();
-    if (!state.apiKey || !state.apiKey.startsWith('sk-')) {
+    const activeKey = resolveApiKey();
+    if (!activeKey) {
       return {
         ok: false,
         notConfigured: true,
-        error: '尚未配置 DeepSeek 查账 API Key（请在 DeepSeek 开放平台生成 sk-... Key 并保存到本地配置）。',
+        error: '尚未配置 DeepSeek 查账 API Key（可在 Telegram 发送 /balance sk-... 或在设置中填写 DeepSeek API Key）。',
       };
     }
     try {
       const res = await fetch(BALANCE_API_URL, {
         headers: {
-          Authorization: 'Bearer ' + state.apiKey,
+          Authorization: 'Bearer ' + activeKey,
           Accept: 'application/json',
         },
         signal: AbortSignal.timeout(10000),
@@ -162,15 +194,18 @@ function createDeepSeekBalance(options = {}) {
     return {
       inline_keyboard: [
         [
-          { text: '🔄 刷新余额', callback_data: 'dsbal:refresh' },
+          { text: '🔄 刷新余额', callback_data: 'dsb:refresh' },
           { text: '💳 去 DeepSeek 充值', url: TOP_UP_URL },
         ],
         [
-          { text: on ? `🔕 关低额预警(¥${state.lowThresholdCny})` : `🔔 开低额预警(¥${state.lowThresholdCny})`, callback_data: 'dsbal:toggle' },
-          { text: '📊 查反重力额度', callback_data: 'agy:usage' },
+          { text: on ? `🔕 关低额预警(¥${state.lowThresholdCny})` : `🔔 开低额预警(¥${state.lowThresholdCny})`, callback_data: 'dsb:toggle' },
         ],
       ],
     };
+  }
+
+  function buildBalanceReplyMarkup() {
+    return buildBalanceMarkup();
   }
 
   function formatBalanceText(res) {
@@ -238,7 +273,8 @@ function createDeepSeekBalance(options = {}) {
     stopWatcher();
     if (!isConfigured()) return;
     // 启动 45 秒后先静默核对一次，之后每 30 分钟巡检一次
-    const bootTimer = setTimeout(() => {
+    bootTimer = setTimeout(() => {
+      bootTimer = null;
       checkAndAlertIfLow().catch(() => {});
     }, 45000);
     if (bootTimer && typeof bootTimer.unref === 'function') bootTimer.unref();
@@ -251,6 +287,10 @@ function createDeepSeekBalance(options = {}) {
   }
 
   function stopWatcher() {
+    if (bootTimer) {
+      clearTimeout(bootTimer);
+      bootTimer = null;
+    }
     if (pollTimer) {
       clearInterval(pollTimer);
       pollTimer = null;
@@ -348,10 +388,12 @@ function createDeepSeekBalance(options = {}) {
     TOP_UP_URL,
     API_KEYS_URL,
     isConfigured,
+    saveConfig,
     fetchBalance,
     formatBalanceText,
     formatCompactLine,
     buildBalanceMarkup,
+    buildBalanceReplyMarkup,
     setAlertEnabled,
     setLowThreshold,
     checkAndAlertIfLow,
@@ -364,5 +406,7 @@ function createDeepSeekBalance(options = {}) {
 
 module.exports = {
   createDeepSeekBalance,
+  createDeepSeekBalanceService: createDeepSeekBalance,
   TOP_UP_URL,
+  API_KEYS_URL,
 };

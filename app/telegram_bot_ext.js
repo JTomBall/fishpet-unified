@@ -2102,7 +2102,17 @@ function createTelegramBotExt(deps = {}) {
       return false;
     }
 
-    if (parts[0] === 'dsb' && deepSeekBalance) {
+    if ((parts[0] === 'dsb' || parts[0] === 'dsbal') && deepSeekBalance) {
+      if (parts[1] === 'toggle' && typeof deepSeekBalance.setAlertEnabled === 'function') {
+        const cur = deepSeekBalance.saveConfig ? deepSeekBalance.saveConfig({}) : {};
+        const nextOn = deepSeekBalance.setAlertEnabled(cur.alertEnabled === false);
+        await notifier.answerCallbackQuery(callbackQueryId, nextOn ? '🔔 已开启低余额预警' : '🔕 已关闭低余额预警');
+        const txt = nextOn
+          ? `🔔 DeepSeek 低余额预警已开启（≤ ¥${cur.lowThresholdCny ?? 5} 自动推送充值入口）`
+          : '🔕 DeepSeek 低余额预警已关闭';
+        await notifier.sendTelegramMessage(txt, { chatId, replyMarkup: deepSeekBalance.buildBalanceReplyMarkup() });
+        return true;
+      }
       await notifier.answerCallbackQuery(callbackQueryId, '💰 正在刷新 DeepSeek 实时余额…');
       const res = await deepSeekBalance.fetchBalance();
       const txt = deepSeekBalance.formatBalanceText(res);
