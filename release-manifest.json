@@ -7,7 +7,7 @@
     "version": "1.27"
   },
   "installer": {
-    "name": "FishPet-Unified-Setup-1.26.exe",
+    "name": "FishPet-Unified-Setup-1.27.exe",
     "scope": "current-user",
     "defaultInstallDir": "%LOCALAPPDATA%\\Programs\\FishPet-Unified",
     "desktopShortcut": true,

@@ -120,8 +120,20 @@ function Invoke-DiagUpload([string]$diagCode, [string]$srcTag) {
     $scrubbed = $scrubbed.Substring($scrubbed.Length - 380000)
   }
 
+  $boundDeviceId = ''
+  $boundMember = ''
+  $bindPath = Join-Path $dataDir 'diag-binding.json'
+  if (Test-Path $bindPath) {
+    try {
+      $bf = Get-Content -LiteralPath $bindPath -Raw -Encoding UTF8 | ConvertFrom-Json
+      if ($bf.deviceId) { $boundDeviceId = [string]$bf.deviceId }
+      if ($bf.memberCode) { $boundMember = [string]$bf.memberCode }
+    } catch {}
+  }
+
   $payloadObj = @{
     diagCode = $diagCode
+    deviceId = $boundDeviceId
     source = $srcTag
     profile = $profileName
     clientVersion = $clientVer
@@ -178,8 +190,22 @@ if ($choice -eq '2') {
   exit 0
 }
 if ($choice -eq '1') {
-  $inCode = (Read-Host "请输入 6 位诊断码 或 你的专属识别码(如 MEM-002)").Trim().ToUpper()
-  if (-not $inCode) {
+  $dDir = Find-FishPetDataDir
+  $boundHint = ''
+  if ($dDir) {
+    $bp = Join-Path $dDir 'diag-binding.json'
+    if (Test-Path $bp) {
+      try {
+        $bo = Get-Content -LiteralPath $bp -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($bo.memberCode -and $bo.deviceId) { $boundHint = ($bo.memberCode + ' / ' + $bo.deviceId) }
+      } catch {}
+    }
+  }
+  if ($boundHint) {
+    Write-Host ("检测到本机已绑定双码：" + $boundHint + "（直接按回车即可免输码上传！）") -ForegroundColor Green
+  }
+  $inCode = (Read-Host "请输入 6 位诊断码 或 专属识别码(如 MEM-011；已绑定可直接回车)").Trim().ToUpper()
+  if (-not $inCode -and -not $boundHint) {
     Write-Host "未输入识别码，已取消。" -ForegroundColor Yellow
     exit 1
   }

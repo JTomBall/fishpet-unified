@@ -6,6 +6,7 @@ const path = require('path');
 const crypto = require('crypto');
 
 const DEFAULT_RELAY_URL = 'https://ajaymac-mini.tail0429d3.ts.net:8443';
+const BINDING_FILENAME = 'diag-binding.json';
 
 function scrubLogText(raw, maxLen = 380000) {
   let s = String(raw || '');
@@ -39,27 +40,78 @@ function readJsonSafe(filePath) {
   return null;
 }
 
-function getOrCreateDeviceId(userDataDir) {
+function writeJsonSafe(filePath, obj) {
   try {
-    if (userDataDir) {
-      const p = path.join(userDataDir, 'diag-device-id.txt');
-      if (fs.existsSync(p)) {
-        const cur = fs.readFileSync(p, 'utf8').trim();
-        if (/^[A-Za-z0-9_-]{6,24}$/.test(cur)) return cur;
-      }
-      const id = 'DEV-' + crypto.createHash('sha256')
-        .update(`${os.hostname()}|${os.platform()}|${os.arch()}|${userDataDir}`)
-        .digest('hex')
-        .slice(0, 12);
-      fs.mkdirSync(userDataDir, { recursive: true });
-      fs.writeFileSync(p, id + '\n', 'utf8');
-      return id;
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    const tmp = filePath + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(obj, null, 2) + '\n', 'utf8');
+    fs.renameSync(tmp, filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function normalizeDeviceId(raw) {
+  const s = String(raw || '').trim().toUpperCase().replace(/[^A-Z0-9-]/g, '');
+  if (/^FP-[A-F0-9]{6}$/.test(s)) return s;
+  if (/^[A-F0-9]{6}$/.test(s)) return 'FP-' + s;
+  return '';
+}
+
+function deriveDeviceId(userDataDir) {
+  const seed = `${os.hostname()}|${os.platform()}|${os.arch()}|${String(userDataDir || '')}`;
+  const hex = crypto.createHash('sha256').update(seed).digest('hex').slice(0, 6).toUpperCase();
+  return 'FP-' + hex;
+}
+
+function getBindingFilePath(userDataDir) {
+  return userDataDir ? path.join(userDataDir, BINDING_FILENAME) : '';
+}
+
+function getDiagBindingState(userDataDir) {
+  const fp = getBindingFilePath(userDataDir);
+  const saved = fp ? readJsonSafe(fp) : null;
+  let deviceId = normalizeDeviceId(saved && saved.deviceId);
+  if (!deviceId) {
+    deviceId = deriveDeviceId(userDataDir);
+    if (fp) {
+      writeJsonSafe(fp, {
+        deviceId,
+        memberCode: '',
+        dualCode: '',
+        qqNick: '',
+        boundAt: 0,
+      });
     }
-  } catch {}
-  return 'DEV-' + crypto.createHash('sha256')
-    .update(`${os.hostname()}|${os.platform()}|${os.arch()}`)
-    .digest('hex')
-    .slice(0, 12);
+  }
+  const memberCode = String((saved && saved.memberCode) || '').trim().toUpperCase();
+  const bound = /^(?:MEM|BOT)-[A-Z0-9]{3,8}$/.test(memberCode);
+  const dualCode = bound ? `${memberCode} · ${deviceId}` : '';
+  return {
+    bound,
+    deviceId,
+    memberCode: bound ? memberCode : '',
+    dualCode,
+    qqNick: bound ? String((saved && saved.qqNick) || '') : '',
+    boundAt: bound ? Number((saved && saved.boundAt) || 0) : 0,
+  };
+}
+
+function saveDiagBindingState(userDataDir, state) {
+  const fp = getBindingFilePath(userDataDir);
+  if (!fp) return;
+  writeJsonSafe(fp, {
+    deviceId: state.deviceId,
+    memberCode: state.memberCode || '',
+    dualCode: state.dualCode || '',
+    qqNick: state.qqNick || '',
+    boundAt: state.boundAt || Date.now(),
+  });
+}
+
+function getOrCreateDeviceId(userDataDir) {
+  return getDiagBindingState(userDataDir).deviceId;
 }
 
 function buildDiagnosticBundle({
@@ -109,32 +161,37 @@ function shouldSkipOwnerLifecycle({ edition = 'unified', chatMode = '', userData
     if (userDataDir && fs.existsSync(path.join(userDataDir, 'agy-bridge.json'))) return true;
     const syncCfg = userDataDir ? readJsonSafe(path.join(userDataDir, 'user-accounts', 'qq-pet-sync.json')) : null;
     if (syncCfg && String(syncCfg.memberCode || '').toUpperCase() === 'MEM-001') return true;
+    const diagCfg = userDataDir ? readJsonSafe(path.join(userDataDir, BINDING_FILENAME)) : null;
+    if (diagCfg && String(diagCfg.memberCode || '').toUpperCase() === 'MEM-001') return true;
   } catch {}
   return false;
 }
 
 async function uploadDiagnosticLogs({
-  diagCode,
+  diagCode = '',
   note = '',
   addons = [],
-  userDataDir,
+  userDataDir = '',
   clientVersion = 'unknown',
   source = 'desktop-ui',
+  trigger = 'manual',
   relayUrl = DEFAULT_RELAY_URL,
 } = {}) {
   const code = String(diagCode || '').trim().toUpperCase();
-  const deviceId = getOrCreateDeviceId(userDataDir);
+  const binding = getDiagBindingState(userDataDir);
+  const deviceId = binding.deviceId;
   if (code && !/^(?:[A-Z0-9]{6}|(?:MEM|BOT)-[A-Z0-9]{3,8})$/.test(code)) {
-    return { ok: false, error: '请输入 QQ 机器人发给你的 6 位诊断码，或你的专属识别码（如 MEM-002 / BOT-xxxx）' };
+    return { ok: false, error: '请输入 QQ 机器人发给你的 6 位诊断码，或你的专属识别码（如 MEM-011 / BOT-xxxx）' };
   }
-  if (!code && !deviceId) {
-    return { ok: false, error: '请输入 6 位诊断码或你的专属识别码（如 MEM-002）' };
+  if (!code && !binding.bound) {
+    return { ok: false, error: '本机尚未绑定识别码，请在 QQ 发「领识别码」后填入绑定' };
   }
 
   const bundle = buildDiagnosticBundle({ userDataDir, clientVersion, source, note, addons });
   const payload = {
     diagCode: code,
     deviceId,
+    trigger,
     source,
     profile: bundle.profile,
     clientVersion,
@@ -154,9 +211,26 @@ async function uploadDiagnosticLogs({
     if (!res.ok || !json.ok) {
       return { ok: false, error: json.error || `HTTP ${res.status}` };
     }
+    const resolvedMember = String(json.memberCode || binding.memberCode || '').trim().toUpperCase();
+    const resolvedDual = String(json.dualCode || (resolvedMember ? `${resolvedMember} · ${deviceId}` : '')).trim();
+    let updatedBinding = binding;
+    if (resolvedMember && /^(?:MEM|BOT)-[A-Z0-9]{3,8}$/.test(resolvedMember)) {
+      updatedBinding = {
+        bound: true,
+        deviceId,
+        memberCode: resolvedMember,
+        dualCode: resolvedDual || `${resolvedMember} · ${deviceId}`,
+        qqNick: binding.qqNick || '',
+        boundAt: binding.boundAt || Date.now(),
+      };
+      saveDiagBindingState(userDataDir, updatedBinding);
+    }
     return {
       ok: true,
-      memberCode: json.memberCode,
+      memberCode: resolvedMember,
+      deviceId,
+      dualCode: updatedBinding.dualCode || resolvedDual || resolvedMember,
+      binding: updatedBinding,
       authMode: json.authMode,
       cabinetAction: json.cabinetAction,
       sizeBytes: json.sizeBytes,
@@ -166,8 +240,83 @@ async function uploadDiagnosticLogs({
   }
 }
 
+async function bindAndVerifyDiagnosticDevice({
+  code = '',
+  note = '',
+  addons = [],
+  userDataDir = '',
+  clientVersion = 'unknown',
+  relayUrl = DEFAULT_RELAY_URL,
+} = {}) {
+  const cleanCode = String(code || '').trim().toUpperCase();
+  if (!/^(?:[A-Z0-9]{6}|(?:MEM|BOT)-[A-Z0-9]{3,8})$/.test(cleanCode)) {
+    return { ok: false, error: '请填写有效的识别码（如 MEM-011）或 6 位诊断码（在 QQ 发「领识别码」获取）' };
+  }
+  const cur = getDiagBindingState(userDataDir);
+  const deviceId = cur.deviceId;
+  const osInfo = `${os.platform()} ${os.release()} (${os.arch()})`;
+
+  let bindJson = null;
+  try {
+    const res = await fetch(`${relayUrl.replace(/\/+$/, '')}/relay/diag-bind`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json; charset=utf-8' },
+      body: JSON.stringify({
+        code: cleanCode,
+        deviceId,
+        clientVersion,
+        os: osInfo,
+        deviceName: '桌面大肥鱼',
+      }),
+      signal: AbortSignal.timeout(20000),
+    });
+    bindJson = await res.json().catch(() => ({}));
+    if (!res.ok || !bindJson.ok) {
+      return { ok: false, error: (bindJson && bindJson.error) || `HTTP ${res.status}` };
+    }
+  } catch (e) {
+    return { ok: false, error: `网络绑定失败：${(e && e.message) || e}` };
+  }
+
+  const memberCode = String(bindJson.memberCode || '').trim().toUpperCase();
+  const dualCode = String(bindJson.dualCode || `${memberCode} · ${deviceId}`).trim();
+  const nextBinding = {
+    bound: true,
+    deviceId,
+    memberCode,
+    dualCode,
+    qqNick: String(bindJson.qqNick || ''),
+    boundAt: Date.now(),
+  };
+  saveDiagBindingState(userDataDir, nextBinding);
+
+  // 绑定成功后立刻自动上传一份脱敏日志完成双向功能留档验证
+  const uploadRes = await uploadDiagnosticLogs({
+    diagCode: '',
+    note: note || '双码绑定自动验证留档',
+    addons,
+    userDataDir,
+    clientVersion,
+    source: 'bind-verify',
+    trigger: 'bind_verify',
+    relayUrl,
+  });
+
+  return {
+    ok: true,
+    memberCode,
+    deviceId,
+    dualCode,
+    binding: nextBinding,
+    uploaded: Boolean(uploadRes && uploadRes.ok),
+    sizeBytes: (uploadRes && uploadRes.sizeBytes) || 0,
+    cabinetAction: (uploadRes && uploadRes.cabinetAction) || '',
+    uploadError: uploadRes && !uploadRes.ok ? (uploadRes.error || 'upload-failed') : '',
+  };
+}
+
 function exportDiagnosticLogsLocal({
-  userDataDir,
+  userDataDir = '',
   clientVersion = 'unknown',
   note = '',
   addons = [],
@@ -208,10 +357,11 @@ async function uploadLifecycleLog({
     bootMaxLines: 220,
     oldMaxLines: 40,
   });
-  const deviceId = getOrCreateDeviceId(userDataDir);
+  const binding = getDiagBindingState(userDataDir);
+  const deviceId = binding.deviceId;
   const syncCfg = userDataDir ? readJsonSafe(path.join(userDataDir, 'user-accounts', 'qq-pet-sync.json')) : null;
   const syncToken = syncCfg && syncCfg.syncToken ? String(syncCfg.syncToken).trim() : '';
-  const memberCode = syncCfg && syncCfg.memberCode ? String(syncCfg.memberCode).trim() : '';
+  const memberCode = binding.memberCode || (syncCfg && syncCfg.memberCode ? String(syncCfg.memberCode).trim() : '');
 
   const headers = { 'Content-Type': 'application/json; charset=utf-8' };
   if (syncToken) headers.Authorization = `Bearer ${syncToken}`;
@@ -248,7 +398,10 @@ async function uploadLifecycleLog({
 module.exports = {
   DEFAULT_RELAY_URL,
   scrubLogText,
+  normalizeDeviceId,
   getOrCreateDeviceId,
+  getDiagBindingState,
+  bindAndVerifyDiagnosticDevice,
   shouldSkipOwnerLifecycle,
   uploadDiagnosticLogs,
   exportDiagnosticLogsLocal,

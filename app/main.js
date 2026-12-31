@@ -34,7 +34,7 @@ const {
 } = require('electron');
 const path = require('path');
 const fs = require('fs');
-const { execFile } = require('child_process');
+const { execFile, spawn } = require('child_process');
 const localServer = require('./server');
 const { AgentTransport: PubAgentTransport, readBridgeDiscovery } = require('./agent_transport');
 const { AgentTransport: GlmAgentTransport } = require('./glm_agent_transport');
@@ -65,7 +65,7 @@ function ensureRunAsAdminCompat() {
   const exe = String(process.execPath || '');
   if (!/electron\.exe$/i.test(exe)) return;
   try {
-    const { execFile } = require('child_process');
+    const { execFile, spawn } = require('child_process');
     execFile('reg.exe', [
       'add',
       'HKCU\\Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers',
@@ -270,7 +270,31 @@ try {
 } catch (e) {
   logBytes = 0;
 }
-process.on('uncaughtException', (e) => log('UNCAUGHT ' + (e && e.stack || e)));
+let _bootWindowReady = false;
+let _bootCrashRescueFired = false;
+process.on('uncaughtException', (e) => {
+  log('UNCAUGHT ' + (e && e.stack || e));
+  if (!_bootWindowReady && !_bootCrashRescueFired && process.env.FISHPET_DRYRUN !== '1') {
+    _bootCrashRescueFired = true;
+    try {
+      const rescueBat = path.join(__dirname, '..', '大肥鱼故障救援.bat');
+      if (fs.existsSync(rescueBat)) {
+        log('BOOT_CRASH_RESCUE launching ' + rescueBat);
+        const child = spawn('cmd.exe', ['/c', 'start', '""', rescueBat], {
+          detached: true,
+          stdio: 'ignore',
+          windowsHide: false,
+        });
+        child.unref();
+      }
+    } catch (re) {
+      log('BOOT_CRASH_RESCUE launch failed: ' + ((re && re.message) || re));
+    }
+    setTimeout(() => {
+      try { app.exit(1); } catch { process.exit(1); }
+    }, 250);
+  }
+});
 process.on('unhandledRejection', (e) => log('REJECT ' + (e && e.stack || e)));
 
 const ROOT = path.join(__dirname, '..');
@@ -1576,6 +1600,7 @@ function createWindow() {
   });
   win.webContents.on('preload-error', (_e, p, err) => log('PRELOAD_ERR ' + p + ' ' + (err && err.message)));
   win.webContents.on('did-finish-load', () => {
+    _bootWindowReady = true;
     log('did-finish-load bounds=' + JSON.stringify(win.getBounds()) + ' visible=' + win.isVisible());
     try {
       win.webContents.send('pet:update-event', updater.state());
