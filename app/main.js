@@ -603,7 +603,7 @@ function resolveActiveChatMode(config = {}) {
     return (g && (g.endpoint || g.apiKey)) ? 'api' : 'dsh';
   }
   const g = c.glm && typeof c.glm === 'object' ? c.glm : null;
-  if (g && g.endpoint && g.endpoint !== glmDefaults.officialEndpoint) return 'api';
+  if (g && g.endpoint && !glmDefaults.isOfficialOrRelayEndpoint(g.endpoint)) return 'api';
   return 'glm';
 }
 

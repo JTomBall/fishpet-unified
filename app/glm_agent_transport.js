@@ -26,7 +26,7 @@ const MAX_TEXT_CHARS = 8000;
 
 function isBigModelEndpoint(endpoint) {
   const raw = String(endpoint || '').trim();
-  return !raw || /open\.bigmodel\.cn/i.test(raw);
+  return !raw || /open\.bigmodel\.cn/i.test(raw) || /\/relay\/glm\//i.test(raw);
 }
 
 function sanitizeModelForEndpoint(modelName, endpoint) {

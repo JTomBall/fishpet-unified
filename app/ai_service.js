@@ -215,11 +215,11 @@ function resolveGlmCredentials({ forceGlm = true } = {}) {
     };
   }
 
-  // Fallback to built-in free GLM distribution key
+  // Fallback to built-in free GLM distribution key (or zero-config Mac mini free GLM relay)
   const dist = glmDefaults.withDistributionKey({ endpoint: OFFICIAL_ENDPOINT });
   return {
     provider: 'zhipu-glm',
-    endpoint: OFFICIAL_ENDPOINT,
+    endpoint: String((dist && dist.endpoint) || OFFICIAL_ENDPOINT).trim(),
     apiKey: String((dist && dist.apiKey) || '').trim(),
     models: [...DEFAULT_TEXT_MODELS],
     usingBuiltinFreeKey: Boolean(dist && dist.apiKey),
