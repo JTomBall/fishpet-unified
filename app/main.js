@@ -152,7 +152,7 @@ const createDshTrayController = _dshTrayMod
     });
 
 const { createMarketWatchService } = require('./market_watch');
-const { createDeepSeekBalanceService } = require('./deepseek_balance');
+const { createDeepSeekBalance } = require('./deepseek_balance');
 const { createTelegramBotExt } = require('./telegram_bot_ext');
 
 function migrateLegacyUserDataIfNeeded(targetDir, appDataRoot) {
@@ -8699,18 +8699,24 @@ function teardownMailParcel() {
 }
 
 // DeepSeek / DSH 实时余额查询 + 低余额预警（0 消耗直连 api.deepseek.com/user/balance）
-const deepSeekBalance = createDeepSeekBalanceService({
-  dataFile: path.join(USER_ACCOUNTS_DIR, 'deepseek-balance.json'),
-  getExternalApiKey: () => {
-    try {
-      const key = petPrefs && petPrefs.customApi && petPrefs.customApi.apiKey;
-      const base = petPrefs && petPrefs.customApi && petPrefs.customApi.baseUrl;
-      if (key && (!base || /deepseek/i.test(String(base)))) return String(key).trim();
-    } catch {}
-    return '';
-  },
-  log,
-});
+let deepSeekBalance = null;
+try {
+  deepSeekBalance = createDeepSeekBalance({
+    dataFile: path.join(USER_ACCOUNTS_DIR, 'deepseek-balance.json'),
+    getExternalApiKey: () => {
+      try {
+        const key = petPrefs && petPrefs.customApi && petPrefs.customApi.apiKey;
+        const base = petPrefs && petPrefs.customApi && petPrefs.customApi.baseUrl;
+        if (key && (!base || /deepseek/i.test(String(base)))) return String(key).trim();
+      } catch {}
+      return '';
+    },
+    log,
+  });
+} catch (dsbErr) {
+  log('deepseek_balance init err: ' + ((dsbErr && dsbErr.message) || dsbErr));
+  deepSeekBalance = null;
+}
 
 ipcMain.handle('pet:portfolio-guards-get', async (_event, forceFresh) => {
   if (!portfolioTracker || !profitGuard) return { installed: false, positions: [], guards: [] };
@@ -9115,24 +9121,26 @@ app.whenReady().then(async () => {
   tryInitDocScanner();
   tryInitExpenseLedger();
   tryInitMailParcel();
-  deepSeekBalance.startWatcher({
-    onLowAlert: async (ev) => {
-      try {
-        if (mobileNotifier) {
-          await mobileNotifier.notify({
-            event: 'dailyBrief',
-            title: ev.title,
-            body: ev.text || ev.summary,
-            priority: 'high',
-            barkCall: false,
-            replyMarkup: ev.replyMarkup,
-          });
+  if (deepSeekBalance && typeof deepSeekBalance.startWatcher === 'function') {
+    deepSeekBalance.startWatcher({
+      onLowAlert: async (ev) => {
+        try {
+          if (mobileNotifier) {
+            await mobileNotifier.notify({
+              event: 'dailyBrief',
+              title: ev.title,
+              body: ev.text || ev.summary,
+              priority: 'high',
+              barkCall: false,
+              replyMarkup: ev.replyMarkup,
+            });
+          }
+        } catch (e) {
+          log('deepseek low-balance alert err: ' + ((e && e.message) || e));
         }
-      } catch (e) {
-        log('deepseek low-balance alert err: ' + ((e && e.message) || e));
-      }
-    },
-  });
+      },
+    });
+  }
   mobileNotifier.syncPolling();
   setTimeout(() => {
     try {
@@ -9147,6 +9155,6 @@ app.whenReady().then(async () => {
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
 });
 
-app.on('before-quit', () => { if (uacWatcher) { try { uacWatcher.stop(); } catch {} } stopWorkProgressMonitor(); teardownPortfolioGuard(); teardownMailParcel(); deepSeekBalance.stopWatcher(); reminderCenter.stop(); megaBackup.dispose(); mobileNotifier.dispose(); destroyTray(); updater.dispose(); stopDshAutoSetup(); shutdownAgent(); });
-app.on('will-quit', () => { stopWorkProgressMonitor(); teardownPortfolioGuard(); teardownMailParcel(); deepSeekBalance.stopWatcher(); reminderCenter.stop(); megaBackup.dispose(); mobileNotifier.dispose(); destroyTray(); globalShortcut.unregisterAll(); updater.dispose(); stopDshAutoSetup(); shutdownAgent(); });
+app.on('before-quit', () => { if (uacWatcher) { try { uacWatcher.stop(); } catch {} } stopWorkProgressMonitor(); teardownPortfolioGuard(); teardownMailParcel(); if (deepSeekBalance && typeof deepSeekBalance.stopWatcher === 'function') deepSeekBalance.stopWatcher(); reminderCenter.stop(); megaBackup.dispose(); mobileNotifier.dispose(); destroyTray(); updater.dispose(); stopDshAutoSetup(); shutdownAgent(); });
+app.on('will-quit', () => { stopWorkProgressMonitor(); teardownPortfolioGuard(); teardownMailParcel(); if (deepSeekBalance && typeof deepSeekBalance.stopWatcher === 'function') deepSeekBalance.stopWatcher(); reminderCenter.stop(); megaBackup.dispose(); mobileNotifier.dispose(); destroyTray(); globalShortcut.unregisterAll(); updater.dispose(); stopDshAutoSetup(); shutdownAgent(); });
 app.on('window-all-closed', () => { mobileNotifier.dispose(); destroyTray(); updater.dispose(); stopDshAutoSetup(); shutdownAgent(); app.quit(); });
