@@ -229,7 +229,7 @@ function createWhatsNewController(options = {}) {
 
   if (ipcMain) {
     ipcMain.handle('pet:whats-new-data', () => loadPayload());
-    ipcMain.handle('pet:whats-new-install-addon', async (_e, id) => await onInstallAddon(String(id || '').trim()));
+    ipcMain.handle('pet:whats-new-install-addon', async (_e, id) => await onInstallAddon(String(id || '').trim(), whatsNewWin));
     ipcMain.handle('pet:whats-new-dismiss-addon', (_e, id) => onDismissAddon(String(id || '').trim()));
     ipcMain.handle('pet:whats-new-open-addon', (_e, id) => onOpenAddon(String(id || '').trim()));
     ipcMain.handle('pet:whats-new-restart', () => onRestartNow());

@@ -1,4 +1,4 @@
-# JTomBall和她刚出生的肥鱼仔
+﻿# JTomBall和她刚出生的肥鱼仔
 
 ﻿$ErrorActionPreference = 'Stop'
 # Windows-native hardware snapshot: ACPI thermal zones + performance counters.
@@ -22,7 +22,10 @@ try {
   foreach ($z in $zones) {
     try {
       $celsius = [math]::Round(($z.CurrentTemperature / 10.0) - 273.15, 1)
-      $temps += $celsius
+      # Filter out bogus BIOS/ACPI placeholder readings (e.g. 2732 = 0.0C or >135C)
+      if ($celsius -gt 5 -and $celsius -lt 135) {
+        $temps += $celsius
+      }
     } catch {}
   }
   $result.thermalZones = $temps

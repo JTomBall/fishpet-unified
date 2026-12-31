@@ -12,7 +12,7 @@ contextBridge.exposeInMainWorld('migrationWizard', {
     ipcRenderer.on('pet:update-event', handler);
     return () => { try { ipcRenderer.removeListener('pet:update-event', handler); } catch {} };
   },
-  installAddon: (id) => ipcRenderer.invoke('pet:addons-install', id),
+  installAddon: (id) => ipcRenderer.invoke('pet:addons-install', id, { source: 'wizard', silentPrompt: true }),
   uninstallAddon: (id) => ipcRenderer.invoke('pet:addons-uninstall', id),
   apply: (payload) => ipcRenderer.invoke('pet:migration-wizard-apply', payload),
   skip: () => ipcRenderer.invoke('pet:migration-wizard-skip'),

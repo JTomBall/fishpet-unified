@@ -19,6 +19,7 @@ const {
   app,
   BrowserWindow,
   desktopCapturer,
+  dialog,
   ipcMain,
   screen,
   Menu,
@@ -2214,9 +2215,18 @@ const hwConfigStore = createHwConfigStore({
   defaults: { cpuTempAlertC: 99 },
 });
 
-ipcMain.handle('pet:hw-config-get', () => ({ ok: true, config: hwConfigStore.get() }));
+ipcMain.handle('pet:hw-config-get', () => ({
+  ok: true,
+  config: hwConfigStore.get(),
+  sensorGuard: getThermalSensorGuardStatus(),
+}));
 ipcMain.handle('pet:hw-config-set', async (_event, patch) => {
-  const next = hwConfigStore.update(patch);
+  const safePatch = (patch && typeof patch === 'object') ? { ...patch } : {};
+  const guard = getThermalSensorGuardStatus();
+  if (safePatch.autoFanBoostEnabled === true && !guard.sensorInstalled) {
+    safePatch.autoFanBoostEnabled = false;
+  }
+  const next = hwConfigStore.update(safePatch);
   if (!next.autoFanBoostEnabled && typeof thermalFanBoostActive !== 'undefined' && thermalFanBoostActive) {
     try {
       const restore = await setAllFansPercent(50, Object.keys(thermalSavedFanSpeeds).length ? thermalSavedFanSpeeds : null);
@@ -2225,7 +2235,7 @@ ipcMain.handle('pet:hw-config-set', async (_event, patch) => {
       log('thermal fan restore (disabled by user): ' + (restore.applied.join(', ') || 'none'));
     } catch {}
   }
-  return { ok: true, config: next };
+  return { ok: true, config: next, sensorGuard: getThermalSensorGuardStatus() };
 });
 ipcMain.handle('pet:hw-config-reset', () => ({ ok: true, config: hwConfigStore.reset() }));
 
@@ -2827,42 +2837,108 @@ function markCloudAddonSeen(id) {
 function getUnseenNewAddons() {
   return moduleManager.listNewUninstalled(getSeenCloudAddons());
 }
-async function installCloudAddonWithHooks(id) {
+let addonRestartPromptOpen = false;
+const pendingRestartAddonNames = new Set();
+
+function notifyAddonRestartNeededToRenderer(addonName, { action = '安装', announce = true } = {}) {
+  const label = String(addonName || '').trim();
+  if (label) pendingRestartAddonNames.add(label);
+  if (!win || win.isDestroyed()) return;
+  try {
+    win.webContents.send('pet:addon-restart-needed', {
+      addonName: label,
+      allNames: [...pendingRestartAddonNames],
+      action,
+      announce: announce === true,
+    });
+  } catch {}
+}
+
+async function promptAddonRestartIfNeeded(addonName, { parentWin = null, action = '安装' } = {}) {
+  const label = String(addonName || '').trim() || '新功能模块';
+  pendingRestartAddonNames.add(label);
+  if (addonRestartPromptOpen) return { prompted: false, restarted: false };
+  addonRestartPromptOpen = true;
+  try {
+    const names = [...pendingRestartAddonNames];
+    const titleNames = names.length > 1 ? names.join('、') : label;
+    const owner = parentWin && !parentWin.isDestroyed() ? parentWin : (win && !win.isDestroyed() ? win : null);
+    const res = await dialog.showMessageBox(owner || undefined, {
+      type: 'info',
+      title: '需要重启大肥鱼生效',
+      message: `模块「${titleNames}」已${action}完成，需要重启生效`,
+      detail: '新安装的云端模块需要重启大肥鱼桌宠，才能完整加载后台服务、界面入口与安全组件。\n\n如果你还要继续安装其他模块，可先点「稍后重启」，装完后随时点顶部「立即重启生效」即可。',
+      buttons: ['立即重启生效', '稍后重启'],
+      defaultId: 0,
+      cancelId: 1,
+      noLink: true,
+    });
+    if (res && res.response === 0) {
+      setTimeout(() => {
+        try { restartPetApp('addon-change'); } catch { app.relaunch(); app.quit(); }
+      }, 200);
+      return { prompted: true, restarted: true };
+    }
+    return { prompted: true, restarted: false };
+  } catch (err) {
+    log('promptAddonRestartIfNeeded error: ' + ((err && err.message) || err));
+    return { prompted: false, restarted: false };
+  } finally {
+    addonRestartPromptOpen = false;
+  }
+}
+
+async function installCloudAddonWithHooks(id, opts = {}) {
   const key = String(id || '').trim();
+  const options = opts && typeof opts === 'object' ? opts : {};
+  const metaBefore = (moduleManager.list() || []).find((m) => m && m.id === key);
   const res = await moduleManager.install(key);
   if (res && res.ok) {
+    const addonName = (metaBefore && metaBefore.name) || key;
+    res.addonName = addonName;
     markCloudAddonSeen(key);
     if (key === 'game-calendar') {
       tryInitGameCalendar({ autoRefresh: true });
       refreshTrayMenu();
-      res.needsRestart = false;
       res.hotActivated = true;
     }
     if (key === 'portfolio-guard') {
       tryInitPortfolioGuard();
       _telegramBotExt = null;
-      res.needsRestart = false;
       res.hotActivated = true;
     }
     if (key === 'doc-scanner') {
       tryInitDocScanner();
       _telegramBotExt = null;
-      res.needsRestart = false;
       res.hotActivated = true;
     }
     if (key === 'mail-parcel') {
       tryInitMailParcel();
       _telegramBotExt = null;
-      res.needsRestart = false;
       res.hotActivated = true;
     }
     if (key === 'expense-ledger') {
       tryInitExpenseLedger();
       _telegramBotExt = null;
-      res.needsRestart = false;
       res.hotActivated = true;
     }
-    notifyNewAddonsToRenderer();
+    // 无论模块是否支持部分热启用，均统一标记需重启并提示用户重启，确保所有主/渲染端入口与组件完全生效
+    res.needsRestart = true;
+    notifyNewAddonsToRenderer({ announce: false, installedId: key, installedName: addonName });
+    if (options.source !== 'wizard') {
+      notifyAddonRestartNeededToRenderer(addonName, {
+        action: options.action || '安装',
+        announce: options.announce !== false,
+      });
+      if (options.silentPrompt !== true) {
+        setTimeout(() => {
+          promptAddonRestartIfNeeded(addonName, {
+            parentWin: options.parentWin || null,
+            action: options.action || '安装',
+          }).catch(() => {});
+        }, 280);
+      }
+    }
   }
   return res;
 }
@@ -2886,9 +2962,20 @@ function notifyNewAddonsToRenderer(opts = {}) {
     win.webContents.send('pet:new-addons-available', {
       addons: getUnseenNewAddons(),
       announce: opts.announce === true,
+      installedId: opts.installedId || '',
+      installedName: opts.installedName || '',
     });
   } catch {}
 }
+
+const {
+  getDiagBindingState,
+  bindAndVerifyDiagnosticDevice,
+  uploadDiagnosticLogs,
+  exportDiagnosticLogsLocal,
+  shouldSkipOwnerLifecycle,
+  uploadLifecycleLog,
+} = require('./diag_uploader');
 
 ipcMain.handle('pet:addons-list', () => ({ ok: true, addons: moduleManager.list() }));
 ipcMain.handle('pet:addons-new-unseen', () => ({ ok: true, addons: getUnseenNewAddons() }));
@@ -2897,13 +2984,80 @@ ipcMain.handle('pet:addons-dismiss-new', (_event, id) => {
   notifyNewAddonsToRenderer({ announce: false });
   return { ok: true, addons: getUnseenNewAddons() };
 });
-ipcMain.handle('pet:addons-install', async (_event, id) => installCloudAddonWithHooks(id));
+ipcMain.handle('pet:addons-install', async (_event, id, opts) => {
+  const options = opts && typeof opts === 'object' ? { ...opts } : {};
+  if (!options.parentWin && _event && _event.sender) {
+    try { options.parentWin = BrowserWindow.fromWebContents(_event.sender); } catch {}
+  }
+  return installCloudAddonWithHooks(id, options);
+});
 ipcMain.handle('pet:addons-uninstall', async (_event, id) => uninstallCloudAddonWithHooks(id));
 ipcMain.handle('pet:restart-now', () => {
   setTimeout(() => {
     try { restartPetApp('addon-change'); } catch { app.relaunch(); app.quit(); }
   }, 300);
   return { ok: true };
+});
+ipcMain.handle('pet:diag-binding-get', () => {
+  try {
+    return { ok: true, ...getDiagBindingState(app.getPath('userData')) };
+  } catch (e) {
+    return { ok: false, error: (e && e.message) || 'read-binding-failed' };
+  }
+});
+ipcMain.handle('pet:diag-bind-and-verify', async (_event, payload) => {
+  const p = payload && typeof payload === 'object' ? payload : {};
+  const installedAddons = (moduleManager && typeof moduleManager.list === 'function' ? moduleManager.list() : [])
+    .filter((a) => a && a.installed)
+    .map((a) => a.id);
+  const verInfo = getPetVersionInfo();
+  const res = await bindAndVerifyDiagnosticDevice({
+    code: String(p.code || p.diagCode || '').trim(),
+    note: String(p.note || '').trim(),
+    addons: installedAddons,
+    userDataDir: app.getPath('userData'),
+    clientVersion: (verInfo && verInfo.tag) || 'unified',
+  });
+  log(`diag-bind-and-verify ok=${Boolean(res && res.ok)} dual=${(res && res.dualCode) || '-'} uploaded=${Boolean(res && res.uploaded)} err=${(res && res.error) || '-'}`);
+  return res;
+});
+ipcMain.handle('pet:diag-log-upload', async (_event, payload) => {
+  const p = payload && typeof payload === 'object' ? payload : {};
+  const installedAddons = (moduleManager && typeof moduleManager.list === 'function' ? moduleManager.list() : [])
+    .filter((a) => a && a.installed)
+    .map((a) => a.id);
+  const verInfo = getPetVersionInfo();
+  const res = await uploadDiagnosticLogs({
+    diagCode: String(p.diagCode || '').trim(),
+    note: String(p.note || '').trim(),
+    addons: installedAddons,
+    userDataDir: app.getPath('userData'),
+    clientVersion: (verInfo && verInfo.tag) || 'unified',
+    source: 'settings-ui',
+  });
+  log(`diag-log-upload ok=${Boolean(res && res.ok)} member=${(res && res.memberCode) || '-'} err=${(res && res.error) || '-'}`);
+  return res;
+});
+ipcMain.handle('pet:diag-log-export', async (_event, payload) => {
+  const p = payload && typeof payload === 'object' ? payload : {};
+  const installedAddons = (moduleManager && typeof moduleManager.list === 'function' ? moduleManager.list() : [])
+    .filter((a) => a && a.installed)
+    .map((a) => a.id);
+  const verInfo = getPetVersionInfo();
+  let desktopDir = '';
+  try { desktopDir = app.getPath('desktop'); } catch {}
+  const res = exportDiagnosticLogsLocal({
+    userDataDir: app.getPath('userData'),
+    clientVersion: (verInfo && verInfo.tag) || 'unified',
+    note: String(p.note || '').trim(),
+    addons: installedAddons,
+    destDir: desktopDir,
+  });
+  if (res && res.ok && res.filePath) {
+    try { shell.showItemInFolder(res.filePath); } catch {}
+  }
+  log(`diag-log-export ok=${Boolean(res && res.ok)} path=${(res && res.filePath) || '-'}`);
+  return res;
 });
 
 // ---------- 暴露公共免费 GLM 智能接口（供内置模块 / 渲染端 / 云端扩展模块统一调用） ----------
@@ -2916,6 +3070,63 @@ ipcMain.handle('pet:ai-vision', async (_event, options) => aiService.vision(opti
 // 通过 app/tools/lhm-fanctl.exe 直接操作主板上的 NCT6798D 控制通道，
 // 不依赖 Armoury Crate 的界面，也不受它 WebView 起不来的影响。
 const FANCTL_EXE = path.join(__dirname, 'tools', 'lhm-fanctl.exe');
+const SENSOR_BRIDGE_EXE = path.join(__dirname, 'tools', 'sensor', 'fishpet-sensor.exe');
+const VALID_HW_TEMP_SOURCES = new Set(['lhm', 'fishpet-sensor', 'lhm-http']);
+let lastHwSensorSnapshot = null;
+let thermalFailSafeMaxDispatched = false;
+let fanTakenOverByPet = false;
+
+function isValidHardwareTempC(v) {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 && n < 130;
+}
+
+function getThermalSensorGuardStatus(snapshot = null) {
+  const snap = snapshot || lastHwSensorSnapshot;
+  const sensorBinaryInstalled = fs.existsSync(SENSOR_BRIDGE_EXE);
+  const fanctlInstalled = fs.existsSync(FANCTL_EXE);
+  const snapSource = snap && snap.source ? String(snap.source) : '';
+  const hasExternalLhm = snapSource === 'lhm-http';
+  const sensorInstalled = sensorBinaryInstalled || hasExternalLhm;
+  const sourceTrusted = VALID_HW_TEMP_SOURCES.has(snapSource);
+  const hasValidTemp = Boolean(
+    snap && snap.ok === true && sourceTrusted
+    && (isValidHardwareTempC(snap.maxTemp) || isValidHardwareTempC(snap.gpuTemp))
+  );
+  const canControlFans = Boolean(sensorInstalled && fanctlInstalled && (snap ? hasValidTemp : true));
+  let reason = '';
+  if (!sensorInstalled) reason = 'temp-sensor-not-installed';
+  else if (!fanctlInstalled) reason = 'fanctl-missing';
+  else if (snap && !hasValidTemp) reason = 'temp-reading-invalid';
+  return {
+    sensorInstalled,
+    sensorBinaryInstalled,
+    fanctlInstalled,
+    sourceTrusted,
+    hasValidTemp,
+    canControlFans,
+    failSafeMaxDispatched: thermalFailSafeMaxDispatched,
+    reason,
+    source: snapSource || 'none',
+  };
+}
+
+async function dispatchThermalFailSafeMax(reason = 'temp-sensor-unavailable') {
+  if (thermalFailSafeMaxDispatched) return { ok: true, alreadyDispatched: true };
+  if (!fs.existsSync(FANCTL_EXE)) return { ok: false, skipped: 'fanctl-missing' };
+  thermalFailSafeMaxDispatched = true;
+  thermalFanBoostActive = false;
+  thermalSavedFanSpeeds = {};
+  fanTakenOverByPet = false;
+  try {
+    const maxRes = await setAllFansPercent(100, null, { allowFailSafeMax: true });
+    log('thermal fail-safe MAX 100% dispatched then relinquished control (' + reason + '): ' + ((maxRes && maxRes.applied && maxRes.applied.join(', ')) || 'none'));
+    return { ok: Boolean(maxRes && maxRes.ok), applied: (maxRes && maxRes.applied) || [] };
+  } catch (err) {
+    log('thermal fail-safe MAX 100% err: ' + ((err && err.message) || err));
+    return { ok: false, error: (err && err.message) || 'fail-safe-err' };
+  }
+}
 
 function runFanCtl(args, timeoutMs = 20000) {
   return new Promise((resolve) => {
@@ -2947,12 +3158,28 @@ function runFanCtl(args, timeoutMs = 20000) {
 }
 
 ipcMain.handle('pet:fan-list', async () => {
+  const snap = await hwmon.readSnapshot().catch(() => null);
+  if (snap && snap.ok === true) lastHwSensorSnapshot = snap;
+  const guard = getThermalSensorGuardStatus(snap);
+  if (!guard.canControlFans) {
+    return { ok: false, fans: [], error: 'temp-sensor-required', guard };
+  }
   const result = await runFanCtl(['list']);
-  if (!result.ok) return { ok: false, fans: [], error: result.error };
-  return { ok: true, fans: Array.isArray(result.value) ? result.value : [] };
+  if (!result.ok) return { ok: false, fans: [], error: result.error, guard };
+  return { ok: true, fans: Array.isArray(result.value) ? result.value : [], guard };
 });
 
 ipcMain.handle('pet:fan-set', async (_event, payload) => {
+  const snap = await hwmon.readSnapshot().catch(() => null);
+  if (snap && snap.ok === true) lastHwSensorSnapshot = snap;
+  const guard = getThermalSensorGuardStatus(snap);
+  if (!guard.canControlFans) {
+    if (guard.fanctlInstalled && !thermalFailSafeMaxDispatched) {
+      await dispatchThermalFailSafeMax('fan-set:' + guard.reason);
+    }
+    log('fan-set blocked by thermal safety guard (relinquished after fail-safe max): ' + guard.reason);
+    return { ok: false, error: 'temp-sensor-required', guard: getThermalSensorGuardStatus(snap) };
+  }
   const name = String((payload && payload.name) || '').trim();
   const raw = Number(payload && payload.value);
   if (!name || !Number.isFinite(raw)) return { ok: false, error: 'bad-input' };
@@ -2960,6 +3187,7 @@ ipcMain.handle('pet:fan-set', async (_event, payload) => {
     'set', name, String(Math.max(0, Math.min(100, Math.round(raw)))),
   ]);
   if (!result.ok) return { ok: false, error: result.error };
+  fanTakenOverByPet = true;
   return {
     ok: true,
     ...(result.value && typeof result.value === 'object' ? result.value : {}),
@@ -4264,7 +4492,15 @@ function ensureLhmTask() {
 let thermalFanBoostActive = false;
 let thermalSavedFanSpeeds = {};
 
-async function setAllFansPercent(targetPct, perChannelMap = null) {
+async function setAllFansPercent(targetPct, perChannelMap = null, { allowRestoreOnly = false, allowFailSafeMax = false } = {}) {
+  const guard = getThermalSensorGuardStatus();
+  if (!allowRestoreOnly && !allowFailSafeMax && !guard.canControlFans) {
+    if (guard.fanctlInstalled && !thermalFailSafeMaxDispatched) {
+      await dispatchThermalFailSafeMax('setAllFans:' + guard.reason);
+    }
+    log('setAllFansPercent blocked by thermal safety guard (relinquished): ' + guard.reason);
+    return { ok: false, blocked: true, reason: guard.reason, applied: [], saved: {} };
+  }
   const listRes = await runFanCtl(['list']);
   const fans = listRes && listRes.ok && Array.isArray(listRes.value) ? listRes.value : [];
   if (!fans.length) return { ok: false, applied: [], saved: {} };
@@ -4288,27 +4524,40 @@ function startHwAlerts() {
     try {
       const hw = await hwmon.readSnapshot();
       if (!hw || hw.ok !== true) return;
+      lastHwSensorSnapshot = hw;
+      const sensorGuard = getThermalSensorGuardStatus(hw);
       const cfg = hwConfigStore.get();
       const now = Date.now();
       const cpu = Number(hw.cpuLoad);
       const memRatio = Number(hw.memUsedGB) / Math.max(1, Number(hw.memTotalGB));
       const memPct = Number.isFinite(memRatio) ? memRatio * 100 : NaN;
-      const cpuTemp = Number(hw.maxTemp);
-      const gpuTemp = Number(hw.gpuTemp);
+      const cpuTemp = sensorGuard.sourceTrusted && isValidHardwareTempC(hw.maxTemp) ? Number(hw.maxTemp) : NaN;
+      const gpuTemp = sensorGuard.sourceTrusted && isValidHardwareTempC(hw.gpuTemp) ? Number(hw.gpuTemp) : NaN;
 
-      if (thermalFanBoostActive) {
+      if (sensorGuard.canControlFans) {
+        // 温度传感恢复正常后解除故障安全锁
+        if (thermalFailSafeMaxDispatched) {
+          thermalFailSafeMaxDispatched = false;
+          log('thermal sensor recovered; fail-safe lock cleared');
+        }
+      } else if (sensorGuard.fanctlInstalled && (thermalFanBoostActive || fanTakenOverByPet || cfg.autoFanBoostEnabled) && !thermalFailSafeMaxDispatched) {
+        // 无有效温度读数或传感失效：先把全部可控风扇开到最大 100%，随后彻底停止管理
+        await dispatchThermalFailSafeMax('hw-alert-loop:' + sensorGuard.reason);
+      }
+
+      if (thermalFanBoostActive && sensorGuard.canControlFans) {
         const cpuSafe = !Number.isFinite(cpuTemp) || cpuTemp <= cfg.autoFanCpuRestoreC;
         const gpuSafe = !Number.isFinite(gpuTemp) || gpuTemp <= cfg.autoFanGpuRestoreC;
         if (!cfg.autoFanBoostEnabled || (cpuSafe && gpuSafe)) {
-          const restore = await setAllFansPercent(50, Object.keys(thermalSavedFanSpeeds).length ? thermalSavedFanSpeeds : null);
+          const restore = await setAllFansPercent(50, Object.keys(thermalSavedFanSpeeds).length ? thermalSavedFanSpeeds : null, { allowRestoreOnly: true });
           thermalFanBoostActive = false;
           thermalSavedFanSpeeds = {};
           log('thermal fan restore (silent): ' + (restore.applied.join(', ') || 'none'));
         }
       }
 
-      const isCpuBoost = cfg.autoFanBoostEnabled && Number.isFinite(cpuTemp) && cpuTemp >= cfg.autoFanCpuTriggerC;
-      const isGpuBoost = cfg.autoFanBoostEnabled && Number.isFinite(gpuTemp) && gpuTemp >= cfg.autoFanGpuTriggerC;
+      const isCpuBoost = sensorGuard.canControlFans && cfg.autoFanBoostEnabled && Number.isFinite(cpuTemp) && cpuTemp >= cfg.autoFanCpuTriggerC;
+      const isGpuBoost = sensorGuard.canControlFans && cfg.autoFanBoostEnabled && Number.isFinite(gpuTemp) && gpuTemp >= cfg.autoFanGpuTriggerC;
       if (isCpuBoost || isGpuBoost) {
         if (!thermalFanBoostActive) {
           const boost = await setAllFansPercent(cfg.autoFanTargetPct);
@@ -7514,9 +7763,19 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
     return;
   }
 
-  // 2. /fan 远程查看或调节主板风扇（需已安装云端 hw-sensor 模块）
+  // 2. /fan 远程查看或调节主板风扇（强制要求温度传感模块已安装且读数有效）
   if (/^\/fan(@\w+)?(\s+.*)?$/i.test(trimmed)) {
     const arg = trimmed.replace(/^\/fan(@\w+)?/i, '').trim();
+    const snap = await hwmon.readSnapshot().catch(() => null);
+    if (snap && snap.ok === true) lastHwSensorSnapshot = snap;
+    const guard = getThermalSensorGuardStatus(snap);
+    if (!guard.canControlFans) {
+      if (guard.fanctlInstalled && !thermalFailSafeMaxDispatched) {
+        await dispatchThermalFailSafeMax('tg-fan:' + guard.reason);
+      }
+      await notifier.sendTelegramMessage('🛡️ 安全兜底：未检测到有效的硬件温度传感模块或温度读数无效（' + guard.reason + '），已先将可控风扇拉满至 100% 并停止管理风扇！请先在「设置 → 云端功能模块」确认安装【硬件温度传感与风扇温控（必装）】。', { chatId });
+      return;
+    }
     const listRes = await runFanCtl(['list']);
     const fans = listRes && listRes.ok && Array.isArray(listRes.value) ? listRes.value : [];
     if (!fans.length) {
@@ -8888,7 +9147,7 @@ const whatsNew = createWhatsNewController({
     savePrefs();
   },
   getNewAddons: () => getUnseenNewAddons(),
-  installAddon: (id) => installCloudAddonWithHooks(id),
+  installAddon: (id, parentWin) => installCloudAddonWithHooks(id, { parentWin, source: 'whats-new' }),
   dismissAddon: (id) => {
     markCloudAddonSeen(id);
     notifyNewAddonsToRenderer({ announce: false });
@@ -9100,6 +9359,19 @@ app.whenReady().then(async () => {
   marketWatch.start();
   // 启动后后台预热 LHM：等状态分页被打开时传感器已就绪，避免首次 10 秒等待
   // 按需传感：不再开机预热 LHM，平时保持 0 MB 传感开销
+  // 安全强制模块自检：若缺失必装的温度传感模块（hw-sensor），后台自动拉取补装
+  setTimeout(() => {
+    try {
+      if (!moduleManager || typeof moduleManager.list !== 'function') return;
+      const missingReq = moduleManager.list().filter((m) => m && m.required && !m.installed && !m.busy);
+      for (const m of missingReq) {
+        log('auto-installing required safety addon: ' + m.id);
+        installCloudAddonWithHooks(m.id, { action: '自动补装', source: 'boot-required' }).then((r) => {
+          log('required addon install result id=' + m.id + ' ok=' + Boolean(r && r.ok) + (r && r.error ? (' err=' + r.error) : ''));
+        }).catch(() => {});
+      }
+    } catch {}
+  }, 12000);
   // 轻量无头传感桥无需开机常驻计划任务
   // 今日分页：先读磁盘缓存（开关即见），再后台静默刷新一次
   loadTodayCache();
@@ -9113,6 +9385,10 @@ app.whenReady().then(async () => {
       log('self-usage probe: ' + JSON.stringify(usage));
     } catch (e) {}
   }, 10000);
+  // 非主人自用版：启动稳定 15 秒后静默上传一次启动基线日志（方便后续与异常崩溃日志比对）
+  setTimeout(() => {
+    triggerLifecycleBaselineLog('startup', { timeoutMs: 8000 }).catch(() => {});
+  }, 15000);
   startDailyBriefWatch();
   startDismissWatch();
   reminderCenter.start();
@@ -9155,6 +9431,55 @@ app.whenReady().then(async () => {
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
 });
 
-app.on('before-quit', () => { if (uacWatcher) { try { uacWatcher.stop(); } catch {} } stopWorkProgressMonitor(); teardownPortfolioGuard(); teardownMailParcel(); if (deepSeekBalance && typeof deepSeekBalance.stopWatcher === 'function') deepSeekBalance.stopWatcher(); reminderCenter.stop(); megaBackup.dispose(); mobileNotifier.dispose(); destroyTray(); updater.dispose(); stopDshAutoSetup(); shutdownAgent(); });
+let _lifecycleShutdownSent = false;
+function triggerLifecycleBaselineLog(eventName, extra = {}) {
+  try {
+    const userDataDir = app.getPath('userData');
+    if (shouldSkipOwnerLifecycle({ edition: 'unified', chatMode: activeChatMode, userDataDir })) {
+      return Promise.resolve({ ok: true, skipped: 'owner-excluded' });
+    }
+    const ver = (typeof getPetVersionInfo === 'function' && getPetVersionInfo().tag) || app.getVersion();
+    const addons = (moduleManager && typeof moduleManager.list === 'function')
+      ? moduleManager.list().filter((m) => m && m.installed).map((m) => m.id)
+      : [];
+    return uploadLifecycleLog({
+      event: eventName,
+      userDataDir,
+      edition: 'unified',
+      chatMode: activeChatMode,
+      clientVersion: ver,
+      addons,
+      uptimeSec: Math.round(process.uptime()),
+      exitReason: extra.exitReason || '',
+      timeoutMs: extra.timeoutMs || 8000,
+    }).then((r) => {
+      if (r && r.ok && !r.skipped) {
+        log(`lifecycle-log ${eventName} uploaded key=${r.userKey || ''} path=${r.relPath || ''}`);
+      }
+      return r;
+    }).catch(() => ({ ok: false }));
+  } catch {
+    return Promise.resolve({ ok: false });
+  }
+}
+
+app.on('before-quit', (event) => {
+  if (!_lifecycleShutdownSent) {
+    const userDataDir = app.getPath('userData');
+    if (!shouldSkipOwnerLifecycle({ edition: 'unified', chatMode: activeChatMode, userDataDir })) {
+      _lifecycleShutdownSent = true;
+      event.preventDefault();
+      log('lifecycle shutdown: uploading baseline log before exit');
+      Promise.race([
+        triggerLifecycleBaselineLog('shutdown', { exitReason: 'before-quit', timeoutMs: 2400 }),
+        new Promise((resolve) => setTimeout(resolve, 2600)),
+      ]).finally(() => {
+        setImmediate(() => { try { app.quit(); } catch {} });
+      });
+      return;
+    }
+  }
+  if (uacWatcher) { try { uacWatcher.stop(); } catch {} } stopWorkProgressMonitor(); teardownPortfolioGuard(); teardownMailParcel(); if (deepSeekBalance && typeof deepSeekBalance.stopWatcher === 'function') deepSeekBalance.stopWatcher(); reminderCenter.stop(); megaBackup.dispose(); mobileNotifier.dispose(); destroyTray(); updater.dispose(); stopDshAutoSetup(); shutdownAgent();
+});
 app.on('will-quit', () => { stopWorkProgressMonitor(); teardownPortfolioGuard(); teardownMailParcel(); if (deepSeekBalance && typeof deepSeekBalance.stopWatcher === 'function') deepSeekBalance.stopWatcher(); reminderCenter.stop(); megaBackup.dispose(); mobileNotifier.dispose(); destroyTray(); globalShortcut.unregisterAll(); updater.dispose(); stopDshAutoSetup(); shutdownAgent(); });
 app.on('window-all-closed', () => { mobileNotifier.dispose(); destroyTray(); updater.dispose(); stopDshAutoSetup(); shutdownAgent(); app.quit(); });

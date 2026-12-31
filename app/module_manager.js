@@ -48,9 +48,10 @@ const ADDON_CATALOG = [
   },
   {
     id: 'hw-sensor',
-    name: '硬件温度传感与风扇调速',
-    desc: '.NET 4.8 无头按需传感桥 + 主板风扇调速工具（支持读取 CPU / 显卡 / 主板温度与风扇调速）',
+    name: '硬件温度传感与风扇温控（必装）',
+    desc: '【强制安全模块】.NET 4.8 无头按需温度传感桥 + 主板风扇调速工具（未安装温度传感模块时禁止桌宠接管风扇，防止无温控保护引发过热）',
     sizeHint: '约 2.1 MB',
+    required: true,
     assetName: 'addon-hw-sensor.zip',
     checkFiles: ['app/tools/sensor/fishpet-sensor.exe', 'app/tools/lhm-fanctl.exe'],
     ownedPaths: [
@@ -280,6 +281,7 @@ function createModuleManager({ rootDir, log = () => {}, fetchImpl = globalThis.f
       sizeHint: addon.sizeHint,
       assetName: addon.assetName,
       addedInVersion: addon.addedInVersion || '1.0',
+      required: addon.required === true,
       hotActivate: addon.hotActivate === true,
       installed: isInstalled(addon),
       busy: busy.has(addon.id),
@@ -383,6 +385,7 @@ function createModuleManager({ rootDir, log = () => {}, fetchImpl = globalThis.f
   async function uninstall(id) {
     const addon = ADDON_CATALOG.find((a) => a.id === id);
     if (!addon) return { ok: false, error: 'unknown-addon' };
+    if (addon.required === true) return { ok: false, error: 'required-addon-cannot-uninstall' };
     if (busy.has(id)) return { ok: false, error: 'addon-busy' };
     busy.add(id);
     try {

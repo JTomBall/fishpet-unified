@@ -5027,6 +5027,117 @@
   #settingsMenu::-webkit-scrollbar-thumb:hover{
     background:rgba(46,149,173,.48)!important;
   }
+
+  /* ── 设置页顶部吸顶「上传日志」按钮 & 脱敏上传弹窗（常驻可见 + 粉紫玻璃美化） ── */
+  #panel[data-view] .settings-heading{
+    z-index:6!important;
+  }
+  .settings-head-actions{
+    display:inline-flex;align-items:center;gap:6px;flex:0 0 auto;
+  }
+  #panel[data-view] #settingsUploadLogBtn{
+    display:inline-flex;align-items:center;justify-content:center;gap:5px;
+    height:30px;padding:0 11px;border:1px solid rgba(255,255,255,.55);border-radius:999px;
+    background:linear-gradient(135deg,#f472b6 0%,#a855f7 56%,#6366f1 100%);
+    color:#ffffff;font-size:11px;font-weight:750;letter-spacing:.02em;white-space:nowrap;cursor:pointer;
+    box-shadow:0 3px 11px rgba(139,92,246,.30),inset 0 1px 0 rgba(255,255,255,.45);
+    transition:transform .14s ease,filter .14s ease,box-shadow .16s ease;
+  }
+  #panel[data-view] #settingsUploadLogBtn:hover{
+    transform:translateY(-1px);filter:brightness(1.06);
+    box-shadow:0 5px 15px rgba(139,92,246,.38),inset 0 1px 0 rgba(255,255,255,.55);
+  }
+  #panel[data-view] #settingsUploadLogBtn:active{
+    transform:translateY(0) scale(.97);
+  }
+  #panel[data-view] #settingsUploadLogBtn svg{
+    flex:0 0 auto;width:13px;height:13px;
+  }
+  @media (max-width:350px){
+    #panel[data-view] #settingsUploadLogBtn{padding:0 9px;font-size:10.5px;gap:4px}
+    #panel[data-view] #settingsDone{min-width:44px;padding:0 9px}
+  }
+  #diagLogModal{
+    position:absolute;inset:0;z-index:32;display:none;align-items:center;justify-content:center;
+    padding:14px;background:rgba(30,22,48,.34);backdrop-filter:blur(6px);
+  }
+  #diagLogModal.on{display:flex}
+  .diag-log-card{
+    width:100%;max-width:328px;padding:15px 15px 14px;border-radius:18px;
+    border:1px solid rgba(216,190,224,.68);
+    background:linear-gradient(155deg,rgba(255,253,255,.98),rgba(246,241,253,.97));
+    box-shadow:0 16px 38px rgba(48,30,82,.22),inset 0 1px 0 #fff;
+    color:#3a2f46;font-size:12px;
+  }
+  .diag-log-head{
+    display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;
+  }
+  .diag-log-title{
+    display:flex;align-items:center;gap:6px;font-size:14px;font-weight:800;color:#4c1d95;
+  }
+  .diag-log-close{
+    width:26px;height:26px;border:1px solid rgba(168,85,247,.25);border-radius:999px;
+    background:rgba(255,255,255,.8);color:#6b5878;font-size:15px;line-height:1;cursor:pointer;
+  }
+  .diag-log-close:hover{background:#fff;color:#4c1d95}
+  .diag-privacy-pill{
+    padding:6px 9px;border-radius:10px;margin-bottom:9px;
+    background:linear-gradient(135deg,rgba(236,253,245,.95),rgba(239,246,255,.95));
+    border:1px solid rgba(16,185,129,.28);color:#065f46;font-size:10.8px;line-height:1.45;
+  }
+  .diag-steps{
+    margin:0 0 9px;padding:0;list-style:none;font-size:11px;color:#5b4b6b;line-height:1.55;
+  }
+  .diag-steps code{
+    padding:1px 5px;border-radius:5px;background:rgba(139,92,246,.12);
+    color:#6d28d9;font-weight:700;font-family:Consolas,monospace;
+  }
+  .diag-field{margin-bottom:8px}
+  .diag-field label{display:block;font-size:10.8px;font-weight:700;color:#625072;margin-bottom:4px}
+  .diag-dual-badge{
+    display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;
+    padding:7px 10px;border-radius:11px;margin-bottom:8px;
+    background:linear-gradient(135deg,rgba(243,232,255,.95),rgba(239,246,255,.95));
+    border:1px solid rgba(139,92,246,.30);color:#4c1d95;font-size:11px;font-weight:700;
+  }
+  .diag-dual-badge.is-bound{
+    background:linear-gradient(135deg,rgba(236,253,245,.96),rgba(239,246,255,.96));
+    border-color:rgba(16,185,129,.38);color:#065f46;
+  }
+  .diag-dual-code{
+    font-family:Consolas,ui-monospace,monospace;font-size:11.8px;font-weight:800;letter-spacing:.04em;
+  }
+  #diagCodeInput{
+    width:100%;height:36px;padding:0 10px;border:1.5px solid rgba(168,85,247,.38);border-radius:10px;
+    background:#fff;color:#3b0764;font-family:Consolas,ui-monospace,monospace;
+    font-size:14.5px;font-weight:800;letter-spacing:.12em;text-align:center;text-transform:uppercase;outline:none;
+  }
+  #diagCodeInput:focus{border-color:#8b5cf6;box-shadow:0 0 0 3px rgba(139,92,246,.14)}
+  #diagNoteInput{
+    width:100%;height:32px;padding:0 10px;border:1px solid rgba(186,164,206,.5);border-radius:10px;
+    background:rgba(255,255,255,.92);color:#3a2f46;font-size:11.5px;outline:none;
+  }
+  #diagNoteInput:focus{border-color:#8b5cf6;box-shadow:0 0 0 3px rgba(139,92,246,.12)}
+  .diag-actions{display:flex;gap:7px;margin-top:10px}
+  #diagUploadSubmit{
+    flex:1;height:34px;border:none;border-radius:999px;cursor:pointer;
+    background:linear-gradient(135deg,#f472b6 0%,#a855f7 56%,#6366f1 100%);
+    color:#fff;font-size:12px;font-weight:750;
+    box-shadow:0 4px 12px rgba(139,92,246,.28);
+  }
+  #diagUploadSubmit:hover:not(:disabled){filter:brightness(1.06)}
+  #diagUploadSubmit:disabled{opacity:.65;cursor:wait}
+  #diagExportLocal{
+    flex:0 0 auto;height:34px;padding:0 11px;border:1px solid rgba(168,85,247,.34);border-radius:999px;
+    background:rgba(255,255,255,.9);color:#5b4670;font-size:11px;font-weight:700;cursor:pointer;
+  }
+  #diagExportLocal:hover:not(:disabled){background:#fff;border-color:#8b5cf6;color:#4c1d95}
+  #diagLogStatus{
+    margin-top:8px;padding:7px 9px;border-radius:10px;font-size:11px;line-height:1.45;display:none;
+  }
+  #diagLogStatus.is-info{display:block;background:#eff6ff;color:#1d4ed8;border:1px solid rgba(59,130,246,.24)}
+  #diagLogStatus.is-ok{display:block;background:#ecfdf5;color:#065f46;border:1px solid rgba(16,185,129,.3)}
+  #diagLogStatus.is-err{display:block;background:#fef2f2;color:#b91c1c;border:1px solid rgba(239,68,68,.28)}
 </style>
 </head>
 <body>
@@ -5464,7 +5575,13 @@
         <b>桌宠设置</b>
         <span>外观与桌面</span>
       </div>
-      <button id="settingsDone" type="button" title="关闭设置" aria-label="关闭设置">完成</button>
+      <div class="settings-head-actions">
+        <button id="settingsUploadLogBtn" type="button" title="遇到故障？一键上传脱敏诊断日志或导出文件" aria-label="上传诊断日志">
+          <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M8 2.2a.75.75 0 0 1 .55.24l3 3.25a.75.75 0 1 1-1.1 1.02L8.75 4.86V10.5a.75.75 0 0 1-1.5 0V4.86L5.55 6.71a.75.75 0 0 1-1.1-1.02l3-3.25A.75.75 0 0 1 8 2.2ZM3 11.25a.75.75 0 0 1 .75.75v.5c0 .14.11.25.25.25h8a.25.25 0 0 0 .25-.25V12a.75.75 0 0 1 1.5 0v.5A1.75 1.75 0 0 1 12 14.25H4A1.75 1.75 0 0 1 2.25 12.5V12A.75.75 0 0 1 3 11.25Z" fill="currentColor"/></svg>
+          <span>上传日志</span>
+        </button>
+        <button id="settingsDone" type="button" title="关闭设置" aria-label="关闭设置">完成</button>
+      </div>
     </div>
 
     <div class="settings-content">
@@ -5613,9 +5730,12 @@
           <button id="cloudAddonsToggle" class="runtime-action" type="button" title="管理云端功能模块">管理</button>
         </div>
         <div id="cloudAddonsPanel" class="runtime-note" hidden>
+          <div id="cloudAddonsRestartBanner" hidden style="display:none;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;padding:8px 10px;margin:4px 0 8px;border-radius:10px;background:linear-gradient(135deg,rgba(254,243,199,.96),rgba(219,234,254,.96));border:1.5px solid rgba(217,119,6,.45);color:#92400e;font-size:11.5px;font-weight:700">
+            <span id="cloudAddonsRestartText">🔄 已安装新模块，需要重启大肥鱼才能生效</span>
+            <button id="cloudAddonsRestart" class="runtime-action" type="button" style="background:#d97706;color:#fff;border:none;font-weight:700">立即重启生效</button>
+          </div>
           <div id="cloudAddonsList" style="display:flex;flex-direction:column;gap:8px;margin:6px 0"></div>
           <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-top:4px">
-            <button id="cloudAddonsRestart" class="runtime-action" type="button" hidden>立即重启生效</button>
             <span id="cloudAddonsNote" style="font-size:11px;color:var(--ink-2)"></span>
           </div>
         </div>
@@ -6059,6 +6179,38 @@
       <div class="settings-exit-row">
         <button id="fQuit" class="danger" type="button" title="退出桌宠">退出桌宠</button>
       </div>
+    </div>
+  </div>
+  <div id="diagLogModal" role="dialog" aria-modal="true" aria-labelledby="diagLogTitle" aria-hidden="true">
+    <div class="diag-log-card">
+      <div class="diag-log-head">
+        <div id="diagLogTitle" class="diag-log-title">☁️ 一键上传诊断日志</div>
+        <button id="diagLogClose" class="diag-log-close" type="button" aria-label="关闭">×</button>
+      </div>
+      <div id="diagDualBadge" class="diag-dual-badge">
+        <span id="diagDualLabel">🖥️ 双码标识（未绑定）</span>
+        <span id="diagDualCode" class="diag-dual-code">读取中…</span>
+      </div>
+      <div class="diag-privacy-pill">
+        🔒 本地自动脱敏：上传前自动剥离 API Key、密码、邮箱、手机号与个人目录，仅用于开发者排障。
+      </div>
+      <ul class="diag-steps">
+        <li>1. 在 QQ 群或私聊向大肥鱼发送 <code>领识别码</code> 获取专属编号（如 <code>MEM-011</code>）</li>
+        <li>2. 填入下方点「绑定并立即上传留档」；绑定后以后无需输码，随时 1 键直传！</li>
+      </ul>
+      <div class="diag-field">
+        <label id="diagCodeLabel" for="diagCodeInput">专属识别码或 6 位诊断码（QQ 获取）</label>
+        <input id="diagCodeInput" type="text" maxlength="16" placeholder="如 MEM-011 或 A7K9P2" autocomplete="off" spellcheck="false">
+      </div>
+      <div class="diag-field">
+        <label for="diagNoteInput">遇到的问题简述（选填）</label>
+        <input id="diagNoteInput" type="text" maxlength="120" placeholder="例：首次绑定留档 / 温度显示异常" autocomplete="off">
+      </div>
+      <div class="diag-actions">
+        <button id="diagUploadSubmit" type="button">🔗 绑定并立即上传留档</button>
+        <button id="diagExportLocal" type="button" title="导出脱敏日志到桌面并打开所在文件夹">📁 导出文件</button>
+      </div>
+      <div id="diagLogStatus" role="status" aria-live="polite"></div>
     </div>
   </div>
   <!-- /settingsMenu -->

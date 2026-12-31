@@ -36,6 +36,10 @@ contextBridge.exposeInMainWorld('pet', {
   addonsInstall: (id) => ipcRenderer.invoke('pet:addons-install', id),
   addonsUninstall: (id) => ipcRenderer.invoke('pet:addons-uninstall', id),
   restartNow: () => ipcRenderer.invoke('pet:restart-now'),
+  getDiagBinding: () => ipcRenderer.invoke('pet:diag-binding-get'),
+  bindAndVerifyDiag: (payload) => ipcRenderer.invoke('pet:diag-bind-and-verify', payload),
+  uploadDiagLogs: (payload) => ipcRenderer.invoke('pet:diag-log-upload', payload),
+  exportDiagLogsLocal: (payload) => ipcRenderer.invoke('pet:diag-log-export', payload),
   aiStatus: () => ipcRenderer.invoke('pet:ai-status'),
   aiComplete: (options) => ipcRenderer.invoke('pet:ai-complete', options),
   aiCompleteJson: (options) => ipcRenderer.invoke('pet:ai-complete-json', options),
@@ -253,5 +257,10 @@ contextBridge.exposeInMainWorld('pet', {
     const fn = (_e, payload) => { try { cb(payload); } catch {} };
     ipcRenderer.on('pet:new-addons-available', fn);
     return () => { ipcRenderer.removeListener('pet:new-addons-available', fn); };
+  },
+  onAddonRestartNeeded: (cb) => {
+    const fn = (_e, payload) => { try { cb(payload); } catch {} };
+    ipcRenderer.on('pet:addon-restart-needed', fn);
+    return () => { ipcRenderer.removeListener('pet:addon-restart-needed', fn); };
   },
 });

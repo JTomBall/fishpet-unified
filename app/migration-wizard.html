@@ -316,13 +316,16 @@
   function renderAddons() {
     addonsBox.innerHTML = '';
     for (const item of addonsList) {
-      const want = desiredAddons.has(item.id);
+      if (item.required) desiredAddons.add(item.id);
+      const want = item.required ? true : desiredAddons.has(item.id);
       const label = document.createElement('label');
       label.className = 'addon-row';
       const chk = document.createElement('input');
       chk.type = 'checkbox';
       chk.checked = want;
+      if (item.required) chk.disabled = true;
       chk.addEventListener('change', () => {
+        if (item.required) { chk.checked = true; desiredAddons.add(item.id); return; }
         if (chk.checked) desiredAddons.add(item.id);
         else desiredAddons.delete(item.id);
         renderAddons();
@@ -337,7 +340,12 @@
       sz.className = 'size-tag';
       sz.textContent = '(' + item.sizeHint + ')';
       nameRow.appendChild(sz);
-      if (item.installed && want) {
+      if (item.required) {
+        const pill = document.createElement('span');
+        pill.className = item.installed ? 'cur-pill' : 'add-pill';
+        pill.textContent = item.installed ? '强制必装 · 已安装' : '强制必装 · 将自动安装';
+        nameRow.appendChild(pill);
+      } else if (item.installed && want) {
         const pill = document.createElement('span');
         pill.className = 'cur-pill';
         pill.textContent = '已安装';

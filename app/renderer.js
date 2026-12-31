@@ -8543,11 +8543,13 @@ async function refreshStatusPanel() {
         ? memUsed.toFixed(1) + ' / ' + memTotal.toFixed(0) + ' GB' : '—',
       (Number.isFinite(memUsed) && Number.isFinite(memTotal) && memTotal > 0 && memUsed / memTotal >= 0.92)
         ? 'is-hot' : '');
-    setStatusCard('stTempCard', 'stTemp', Number.isFinite(temp) ? Math.round(temp) + '°C' : '—',
-      Number.isFinite(temp) ? (temp >= 90 ? 'is-hot' : temp >= 80 ? 'is-warn' : '') : '');
-    // 数据源不同，温度含义也不同：LHM 是 CPU 核心温度，原生是主板热区
+    const validTemp = Number.isFinite(temp) && temp > 5 && temp < 135;
+    setStatusCard('stTempCard', 'stTemp', validTemp ? Math.round(temp) + '°C' : '—',
+      validTemp ? (temp >= 90 ? 'is-hot' : temp >= 80 ? 'is-warn' : '') : '');
+    // 数据源不同，温度含义也不同：LHM 是 CPU 核心温度，原生是主板热区；无有效读数时引导安装硬件传感模块
     const tempLabelEl = document.querySelector('#stTempCard span');
-    if (tempLabelEl) tempLabelEl.textContent = (v.source === 'lhm' || v.source === 'fishpet-sensor' || v.source === 'lhm-http') ? 'CPU 温度' : '主板热区';
+    const isDirectCpuSensor = (v.source === 'lhm' || v.source === 'fishpet-sensor' || v.source === 'lhm-http');
+    if (tempLabelEl) tempLabelEl.textContent = isDirectCpuSensor ? 'CPU 温度' : (validTemp ? '主板热区' : 'CPU 温度（需装传感）');
 
     // CPU 功耗：无值就整卡隐藏（不显示 "—/"占位"）
     const powerCard = document.getElementById('stPowerCard');
@@ -11296,13 +11298,19 @@ document.querySelectorAll('#fanControlBlock .fan-preset').forEach((button) => {
 });
 
 // ---------- 高温自动提速风扇 + 硬件警报阈值配置 ----------
-function renderHwAlertConfig(cfg) {
+let lastHwSensorGuard = null;
+function renderHwAlertConfig(cfg, sensorGuard = null) {
   if (!cfg || typeof cfg !== 'object') return;
+  if (sensorGuard && typeof sensorGuard === 'object') lastHwSensorGuard = sensorGuard;
+  const guard = lastHwSensorGuard;
+  const fanBlocked = Boolean(guard && (!guard.sensorInstalled || !guard.canControlFans));
   const setVal = (id, v) => { const n = el(id); if (n && document.activeElement !== n) n.value = String(v); };
   const setChk = (id, v) => { const n = el(id); if (n) n.checked = Boolean(v); };
   const setTxt = (id, t) => { const n = el(id); if (n) n.textContent = t; };
 
-  setChk('hwAutoFanToggle', cfg.autoFanBoostEnabled);
+  setChk('hwAutoFanToggle', !fanBlocked && cfg.autoFanBoostEnabled);
+  const autoFanToggleEl = el('hwAutoFanToggle');
+  if (autoFanToggleEl) autoFanToggleEl.disabled = fanBlocked;
   setVal('hwAutoFanTarget', cfg.autoFanTargetPct);
   setTxt('hwAutoFanTargetVal', cfg.autoFanTargetPct + '%');
   setVal('hwAutoFanCpuTrig', cfg.autoFanCpuTriggerC);
@@ -11313,9 +11321,13 @@ function renderHwAlertConfig(cfg) {
   setTxt('hwAutoFanGpuTrigVal', cfg.autoFanGpuTriggerC + '°C');
   setVal('hwAutoFanGpuRest', cfg.autoFanGpuRestoreC);
   setTxt('hwAutoFanGpuRestVal', cfg.autoFanGpuRestoreC + '°C');
-  setTxt('hwAutoFanBadge', cfg.autoFanBoostEnabled
-    ? ('已开启 · CPU≥' + cfg.autoFanCpuTriggerC + '°C→' + cfg.autoFanTargetPct + '%')
-    : '已关闭');
+  setTxt('hwAutoFanBadge', fanBlocked
+    ? (guard && guard.failSafeMaxDispatched
+      ? '故障安全 · 已拉满风扇100%并停止管理（需恢复温度传感）'
+      : '未就绪 · 需先安装温度传感模块（已停止接管风扇）')
+    : (cfg.autoFanBoostEnabled
+      ? ('已开启 · CPU≥' + cfg.autoFanCpuTriggerC + '°C→' + cfg.autoFanTargetPct + '%')
+      : '已关闭'));
 
   setChk('hwAlertToggle', cfg.alertsEnabled);
   setVal('hwAlertCpuTemp', cfg.cpuTempAlertC);
@@ -11335,7 +11347,7 @@ async function loadHwAlertConfig() {
   if (!window.pet || typeof window.pet.hwConfigGet !== 'function') return;
   try {
     const res = await window.pet.hwConfigGet();
-    if (res && res.ok && res.config) renderHwAlertConfig(res.config);
+    if (res && res.ok && res.config) renderHwAlertConfig(res.config, res.sensorGuard || null);
   } catch {}
 }
 
@@ -11343,7 +11355,7 @@ async function saveHwAlertPatch(patch) {
   if (!window.pet || typeof window.pet.hwConfigSet !== 'function') return;
   try {
     const res = await window.pet.hwConfigSet(patch);
-    if (res && res.ok && res.config) renderHwAlertConfig(res.config);
+    if (res && res.ok && res.config) renderHwAlertConfig(res.config, res.sensorGuard || null);
   } catch {}
 }
 
@@ -12999,6 +13011,19 @@ function initChatModeSettings() {
   const addonsSummary = document.getElementById('cloudAddonsSummary');
   const addonsNote = document.getElementById('cloudAddonsNote');
   const addonsRestart = document.getElementById('cloudAddonsRestart');
+  const addonsRestartBanner = document.getElementById('cloudAddonsRestartBanner');
+  const addonsRestartText = document.getElementById('cloudAddonsRestartText');
+  const showCloudAddonsRestartBanner = (namesText) => {
+    if (addonsRestartBanner) {
+      addonsRestartBanner.hidden = false;
+      addonsRestartBanner.style.display = 'flex';
+    }
+    if (addonsRestartText) {
+      addonsRestartText.textContent = namesText
+        ? `🔄 已安装「${namesText}」，需要重启大肥鱼才能生效`
+        : '🔄 已安装新模块，需要重启大肥鱼才能生效';
+    }
+  };
   if (addonsToggle && addonsPanel && addonsListEl) {
     const renderAddons = async () => {
       try {
@@ -13015,7 +13040,7 @@ function initChatModeSettings() {
           info.style.cssText = 'flex:1;min-width:0';
           const title = document.createElement('div');
           title.style.cssText = 'font-weight:700;font-size:12px';
-          title.textContent = item.name + ' (' + item.sizeHint + ') · ' + (item.installed ? '已安装' : '未安装');
+          title.textContent = item.name + ' (' + item.sizeHint + ') · ' + (item.installed ? (item.required ? '已安装 · 必装安全模块' : '已安装') : (item.required ? '未安装 · 强制必装' : '未安装'));
           const desc = document.createElement('div');
           desc.style.cssText = 'font-size:11px;color:var(--ink-2);margin-top:2px';
           desc.textContent = item.desc;
@@ -13024,8 +13049,8 @@ function initChatModeSettings() {
           const btn = document.createElement('button');
           btn.type = 'button';
           btn.className = 'runtime-action';
-          btn.textContent = item.busy ? '处理中…' : (item.installed ? '卸载' : '云端安装');
-          btn.disabled = Boolean(item.busy);
+          btn.textContent = item.busy ? '处理中…' : (item.installed ? (item.required ? '必装锁定' : '卸载') : (item.required ? '立即安装（必装）' : '云端安装'));
+          btn.disabled = Boolean(item.busy || (item.installed && item.required));
           btn.addEventListener('click', async () => {
             btn.disabled = true;
             btn.textContent = item.installed ? '卸载中…' : '下载校验中…';
@@ -13033,8 +13058,18 @@ function initChatModeSettings() {
             try {
               const r = item.installed ? await window.pet.addonsUninstall(item.id) : await window.pet.addonsInstall(item.id);
               if (r && r.ok) {
-                if (addonsNote) addonsNote.textContent = (item.installed ? '已卸载 ' : '已安装 ') + item.name + '，点击重启生效';
-                if (addonsRestart) addonsRestart.hidden = false;
+                if (item.installed) {
+                  if (addonsNote) addonsNote.textContent = '已卸载 ' + item.name + '，建议点击上方「立即重启生效」';
+                  if (addonsRestartBanner) {
+                    addonsRestartBanner.hidden = false;
+                    addonsRestartBanner.style.display = 'flex';
+                    if (addonsRestartText) addonsRestartText.textContent = '🔄 模块已变更（已卸载 ' + item.name + '），建议重启生效';
+                  }
+                } else {
+                  if (addonsNote) addonsNote.textContent = '✅ 已安装「' + item.name + '」，需要重启大肥鱼才能生效！';
+                  showCloudAddonsRestartBanner(item.name);
+                  try { showSpeechBubble(`「${item.name}」安装完成啦！需要重启大肥鱼才能完全生效哦，点一下「立即重启生效」就行～`); } catch {}
+                }
               } else {
                 if (addonsNote) addonsNote.textContent = '操作失败：' + ((r && r.error) || '网络异常');
               }
@@ -13056,6 +13091,20 @@ function initChatModeSettings() {
     if (addonsRestart) {
       addonsRestart.addEventListener('click', () => {
         if (window.pet && typeof window.pet.restartNow === 'function') window.pet.restartNow();
+      });
+    }
+    if (window.pet && typeof window.pet.onAddonRestartNeeded === 'function') {
+      window.pet.onAddonRestartNeeded((info) => {
+        const names = (info && Array.isArray(info.allNames) && info.allNames.length)
+          ? info.allNames.join('、')
+          : ((info && info.addonName) || '');
+        showCloudAddonsRestartBanner(names);
+        if (addonsNote && names) {
+          addonsNote.textContent = `✅ 已${(info && info.action) || '安装'}「${names}」，需要重启大肥鱼才能生效！`;
+        }
+        if (info && info.announce && names) {
+          try { showSpeechBubble(`「${names}」已${info.action || '安装'}完成！需要重启大肥鱼才能完全生效哦～`); } catch {}
+        }
       });
     }
     renderAddons();
@@ -13235,20 +13284,43 @@ if (document.readyState === 'loading') {
 
   // 更新后新云端模块实装推送卡片（聊天区内联交互 + 桌宠轻气泡，用户自主决定是否实装）
   let announcedAddonIds = new Set();
+  const installedPendingRestartNames = new Set();
   function renderNewAddonsPrompt(payload) {
     const addons = (payload && Array.isArray(payload.addons)) ? payload.addons : [];
+    if (payload && payload.installedName) {
+      installedPendingRestartNames.add(String(payload.installedName).trim());
+    }
     const oldBox = document.getElementById('newCloudAddonsPromptBox');
     if (oldBox) oldBox.remove();
-    if (!addons.length || !chatLogEl) return;
+    if ((!addons.length && !installedPendingRestartNames.size) || !chatLogEl) return;
 
     const box = document.createElement('div');
     box.id = 'newCloudAddonsPromptBox';
     box.style.cssText = 'margin:6px 0 8px;padding:10px 11px;border-radius:14px;background:linear-gradient(145deg,rgba(255,251,235,.95),rgba(239,246,255,.95));border:1px solid rgba(59,130,246,.28);box-shadow:0 4px 12px rgba(15,23,42,.06);font-size:12px;color:#1e293b';
 
-    const title = document.createElement('div');
-    title.style.cssText = 'font-weight:700;color:#1d4ed8;margin-bottom:6px';
-    title.textContent = '🎁 更新上线了新云端模块，是否实装？';
-    box.appendChild(title);
+    if (installedPendingRestartNames.size) {
+      const restartBar = document.createElement('div');
+      restartBar.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;padding:7px 9px;margin-bottom:' + (addons.length ? '8px' : '0') + ';border-radius:10px;background:linear-gradient(135deg,rgba(254,243,199,.96),rgba(219,234,254,.96));border:1.5px solid rgba(217,119,6,.45);color:#92400e;font-weight:700;font-size:11.5px';
+      const msg = document.createElement('span');
+      msg.textContent = `🔄 已安装「${[...installedPendingRestartNames].join('、')}」，需要重启大肥鱼才能生效`;
+      const rBtn = document.createElement('button');
+      rBtn.type = 'button';
+      rBtn.textContent = '立即重启生效';
+      rBtn.style.cssText = 'border:none;border-radius:8px;padding:4px 10px;background:#d97706;color:#fff;font-size:11px;font-weight:700;cursor:pointer';
+      rBtn.addEventListener('click', () => {
+        if (window.pet && typeof window.pet.restartNow === 'function') window.pet.restartNow();
+      });
+      restartBar.appendChild(msg);
+      restartBar.appendChild(rBtn);
+      box.appendChild(restartBar);
+    }
+
+    if (addons.length) {
+      const title = document.createElement('div');
+      title.style.cssText = 'font-weight:700;color:#1d4ed8;margin-bottom:6px';
+      title.textContent = '🎁 更新上线了新云端模块，是否实装？';
+      box.appendChild(title);
+    }
 
     for (const a of addons) {
       const row = document.createElement('div');
@@ -13273,7 +13345,7 @@ if (document.readyState === 'loading') {
 
       insBtn.addEventListener('click', async () => {
         if (insBtn.dataset.done === '1') {
-          if (a.id === 'game-calendar') window.pet.openGameCalendarWindow().catch(() => {});
+          if (window.pet && typeof window.pet.restartNow === 'function') window.pet.restartNow();
           return;
         }
         insBtn.disabled = true;
@@ -13281,12 +13353,13 @@ if (document.readyState === 'loading') {
         try {
           const res = await window.pet.addonsInstall(a.id);
           if (res && res.ok) {
+            installedPendingRestartNames.add(a.name);
             insBtn.disabled = false;
             insBtn.dataset.done = '1';
-            insBtn.style.background = '#059669';
-            insBtn.textContent = a.hotActivate ? '✅ 已实装 · 打开 ↗' : '✅ 已实装（重启生效）';
+            insBtn.style.background = '#d97706';
+            insBtn.textContent = '🔄 已实装 · 点击重启生效';
             skipBtn.style.display = 'none';
-            showSpeechBubble(`好耶！「${a.name}」已经帮你实装好啦～`);
+            showSpeechBubble(`好耶！「${a.name}」已经装好啦～需要重启大肥鱼才能完全生效哦，点一下「立即重启生效」就行！`);
           } else {
             insBtn.disabled = false;
             insBtn.textContent = '重试实装';
@@ -13325,4 +13398,168 @@ if (document.readyState === 'loading') {
   if (typeof window.pet.onNewAddonsAvailable === 'function') {
     window.pet.onNewAddonsAvailable(renderNewAddonsPrompt);
   }
+
+  // ── 设置页顶部吸顶「上传日志」按钮 & 双码绑定/脱敏日志上传弹窗 ──
+  (() => {
+    const openBtn = document.getElementById('settingsUploadLogBtn');
+    const modal = document.getElementById('diagLogModal');
+    const closeBtn = document.getElementById('diagLogClose');
+    const dualBadge = document.getElementById('diagDualBadge');
+    const dualLabel = document.getElementById('diagDualLabel');
+    const dualCodeEl = document.getElementById('diagDualCode');
+    const codeLabel = document.getElementById('diagCodeLabel');
+    const codeInput = document.getElementById('diagCodeInput');
+    const noteInput = document.getElementById('diagNoteInput');
+    const uploadBtn = document.getElementById('diagUploadSubmit');
+    const exportBtn = document.getElementById('diagExportLocal');
+    const statusEl = document.getElementById('diagLogStatus');
+    if (!openBtn || !modal) return;
+
+    let currentBinding = { bound: false, deviceId: '', memberCode: '', dualCode: '' };
+
+    const setStatus = (cls, msg) => {
+      if (!statusEl) return;
+      statusEl.className = cls || '';
+      statusEl.textContent = msg || '';
+    };
+    const renderBindingUi = (b) => {
+      currentBinding = b || { bound: false, deviceId: '', memberCode: '', dualCode: '' };
+      if (dualBadge) dualBadge.classList.toggle('is-bound', Boolean(currentBinding.bound));
+      if (dualLabel) dualLabel.textContent = currentBinding.bound ? '✅ 双码已绑定' : '🖥️ 本机设备码（未绑定身份码）';
+      if (dualCodeEl) dualCodeEl.textContent = currentBinding.dualCode || currentBinding.deviceId || '待生成';
+      if (codeLabel) {
+        codeLabel.textContent = currentBinding.bound
+          ? '已绑定免输码直接上传（如需换绑可重填新识别码）'
+          : '专属识别码或 6 位诊断码（QQ 发「领识别码」获取）';
+      }
+      if (uploadBtn && !uploadBtn.disabled) {
+        const typed = (codeInput ? codeInput.value : '').trim();
+        uploadBtn.textContent = (currentBinding.bound && !typed) ? '☁️ 一键安全上传日志' : '🔗 绑定并立即上传留档';
+      }
+    };
+    const refreshBinding = async () => {
+      try {
+        if (window.pet && typeof window.pet.getDiagBinding === 'function') {
+          const res = await window.pet.getDiagBinding();
+          if (res && res.ok) renderBindingUi(res);
+        }
+      } catch {}
+    };
+    const openModal = async () => {
+      setStatus('', '');
+      modal.classList.add('on');
+      modal.setAttribute('aria-hidden', 'false');
+      await refreshBinding();
+      setTimeout(() => { try { (currentBinding.bound ? noteInput : codeInput)?.focus(); } catch {} }, 40);
+    };
+    const closeModal = () => {
+      modal.classList.remove('on');
+      modal.setAttribute('aria-hidden', 'true');
+    };
+
+    openBtn.addEventListener('click', openModal);
+    if (closeBtn) closeBtn.addEventListener('click', closeModal);
+    modal.addEventListener('click', (e) => {
+      if (e.target === modal) closeModal();
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && modal.classList.contains('on')) closeModal();
+    });
+    if (codeInput) {
+      codeInput.addEventListener('input', () => {
+        const cleaned = codeInput.value.toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 16);
+        if (codeInput.value !== cleaned) codeInput.value = cleaned;
+        renderBindingUi(currentBinding);
+      });
+      codeInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && uploadBtn && !uploadBtn.disabled) uploadBtn.click();
+      });
+    }
+
+    if (uploadBtn) {
+      uploadBtn.addEventListener('click', async () => {
+        const typedCode = (codeInput ? codeInput.value : '').trim().toUpperCase();
+        const note = (noteInput ? noteInput.value : '').trim();
+        const needsBind = !currentBinding.bound || Boolean(typedCode);
+
+        if (needsBind && !/^(?:[A-Z0-9]{6}|(?:MEM|BOT)-[A-Z0-9]{3,8})$/.test(typedCode)) {
+          setStatus('is-err', '请先填好从 QQ 机器人领到的识别码（如 MEM-011 或 6 位诊断码），或点右侧「导出文件」。');
+          if (codeInput) codeInput.focus();
+          return;
+        }
+        uploadBtn.disabled = true;
+        if (exportBtn) exportBtn.disabled = true;
+        uploadBtn.textContent = needsBind ? '⏳ 正在双码绑定并上传留档…' : '⏳ 脱敏打包上传中…';
+        setStatus('is-info', needsBind ? '正在绑定双码（身份码 + 本机设备码）并自动上传验证日志…' : '正在本地脱敏并安全上传至开发者排障收件箱…');
+        try {
+          if (needsBind) {
+            if (!window.pet || typeof window.pet.bindAndVerifyDiag !== 'function') {
+              setStatus('is-err', '当前版本不支持双码绑定，请先重启桌宠或点击「导出文件」。');
+              return;
+            }
+            const res = await window.pet.bindAndVerifyDiag({ code: typedCode, note });
+            if (res && res.ok) {
+              if (res.binding) renderBindingUi(res.binding);
+              if (codeInput) codeInput.value = '';
+              const kb = res.sizeBytes ? (res.sizeBytes / 1024).toFixed(1) + ' KB' : '';
+              if (res.uploaded) {
+                setStatus('is-ok', `✅ 双码绑定成功（${res.dualCode}）并已立即上传脱敏留档（${kb}），功能验证通过！`);
+                try { showSpeechBubble(`好耶！双码 ${res.dualCode} 绑定完成，验证日志也同步传好啦～`); } catch {}
+              } else {
+                setStatus('is-ok', `✅ 双码绑定成功（${res.dualCode}），但验证日志上传稍有波动：${res.uploadError || '请再点一次一键上传'}`);
+              }
+            } else {
+              setStatus('is-err', '绑定失败：' + ((res && res.error) || '网络异常，请核对识别码后重试'));
+            }
+          } else {
+            if (!window.pet || typeof window.pet.uploadDiagLogs !== 'function') {
+              setStatus('is-err', '当前版本不支持直传，请先重启桌宠或点击「导出文件」。');
+              return;
+            }
+            const res = await window.pet.uploadDiagLogs({ note });
+            if (res && res.ok) {
+              if (res.binding) renderBindingUi(res.binding);
+              const kb = res.sizeBytes ? (res.sizeBytes / 1024).toFixed(1) + ' KB' : '';
+              setStatus('is-ok', `✅ 上传成功！已按双码归档（${res.dualCode || res.memberCode}${kb ? ' · ' + kb : ''}），开发者马上就能帮你看！`);
+              try { showSpeechBubble(`脱敏日志已经按双码 ${res.dualCode || res.memberCode} 传好啦～`); } catch {}
+            } else {
+              setStatus('is-err', '上传失败：' + ((res && res.error) || '网络异常，可点右侧「导出文件」手动发群'));
+            }
+          }
+        } catch (err) {
+          setStatus('is-err', '操作失败：' + ((err && err.message) || '未知异常，可点右侧「导出文件」'));
+        } finally {
+          uploadBtn.disabled = false;
+          if (exportBtn) exportBtn.disabled = false;
+          renderBindingUi(currentBinding);
+        }
+      });
+    }
+
+    if (exportBtn) {
+      exportBtn.addEventListener('click', async () => {
+        const note = (noteInput ? noteInput.value : '').trim();
+        exportBtn.disabled = true;
+        exportBtn.textContent = '导出中…';
+        try {
+          if (!window.pet || typeof window.pet.exportDiagLogsLocal !== 'function') {
+            setStatus('is-err', '当前版本暂不支持导出，请先重启桌宠。');
+            return;
+          }
+          const res = await window.pet.exportDiagLogsLocal({ note });
+          if (res && res.ok) {
+            const kb = res.sizeBytes ? (res.sizeBytes / 1024).toFixed(1) + ' KB' : '';
+            setStatus('is-ok', `📁 已导出脱敏日志到桌面并为你定位文件（${kb}），可直接拖进 QQ 群文件！`);
+          } else {
+            setStatus('is-err', (res && res.error) || '导出失败');
+          }
+        } catch (err) {
+          setStatus('is-err', '导出失败：' + ((err && err.message) || '未知异常'));
+        } finally {
+          exportBtn.disabled = false;
+          exportBtn.textContent = '📁 导出文件';
+        }
+      });
+    }
+  })();
 })();
