@@ -1595,7 +1595,9 @@ function createWindow() {
       } catch (e) { log('render-gone recover failed: ' + ((e && e.message) || e)); }
     }, 2000);
   });
+  const LIVE2D_NOISE_RE = /^\[pet\]\s+(?:micro-face|behavior\s+(?:start|stop)|ambient(?:-big)?|point\s+|emotion\s+state|model\s+motion|motion\s+hold|cursor\s+feed\s+ok|foot\s+lock)/i;
   win.webContents.on('console-message', (_e, level, message, line, sourceId) => {
+    if (level <= 1 && LIVE2D_NOISE_RE.test(String(message || ''))) return;
     log('PAGE[' + level + '] ' + message + ' @' + (sourceId || '') + ':' + line);
   });
   win.webContents.on('preload-error', (_e, p, err) => log('PRELOAD_ERR ' + p + ' ' + (err && err.message)));

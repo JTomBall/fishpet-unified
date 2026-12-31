@@ -29,15 +29,27 @@ function isBigModelEndpoint(endpoint) {
   return !raw || /open\.bigmodel\.cn/i.test(raw);
 }
 
+function sanitizeModelForEndpoint(modelName, endpoint) {
+  const raw = String(modelName || '').trim();
+  if (!raw) return DEFAULT_GLM_MODEL;
+  if (isBigModelEndpoint(endpoint) && !/^(?:glm-|charglm-|emohaa|codegeex-)/i.test(raw)) {
+    return DEFAULT_GLM_MODEL;
+  }
+  return raw;
+}
+
 function sessionDisplayTitle(cfg) {
-  const modelName = String((cfg && cfg.model) || DEFAULT_GLM_MODEL).trim() || DEFAULT_GLM_MODEL;
+  const modelName = sanitizeModelForEndpoint(cfg && cfg.model, cfg && cfg.endpoint);
   return (isBigModelEndpoint(cfg && cfg.endpoint) ? '本地 GLM · ' : '自定义 API · ') + modelName;
 }
 
 function resolveModelChain(cfg) {
-  const primary = String((cfg && cfg.model) || DEFAULT_GLM_MODEL).trim() || DEFAULT_GLM_MODEL;
-  const custom = Array.isArray(cfg && cfg.fallbackModels) ? cfg.fallbackModels : [];
-  const fallbacks = isBigModelEndpoint(cfg && cfg.endpoint) ? DEFAULT_FALLBACK_MODELS : [];
+  const endpoint = cfg && cfg.endpoint;
+  const primary = sanitizeModelForEndpoint(cfg && cfg.model, endpoint);
+  const custom = Array.isArray(cfg && cfg.fallbackModels)
+    ? cfg.fallbackModels.map((m) => sanitizeModelForEndpoint(m, endpoint))
+    : [];
+  const fallbacks = isBigModelEndpoint(endpoint) ? [DEFAULT_GLM_MODEL, ...DEFAULT_FALLBACK_MODELS] : [];
   const out = [];
   for (const m of [primary, ...custom, ...fallbacks]) {
     const name = String(m || '').trim();
@@ -222,10 +234,11 @@ class AgentTransport {
 
   glmInfo() {
     const configured = Boolean(this.glm && this.glm.apiKey);
+    const effectiveModel = sanitizeModelForEndpoint(this.glm && this.glm.model, this.glm && this.glm.endpoint);
     return {
       ok: true,
       configured,
-      model: String((this.glm && this.glm.model) || DEFAULT_GLM_MODEL),
+      model: effectiveModel,
       visionModel: String((this.glm && this.glm.visionModel) || DEFAULT_VISION_MODEL),
       endpointHost: safeHost(this.glm && this.glm.endpoint),
       historyCount: this.glmHistory.length,
@@ -268,7 +281,8 @@ class AgentTransport {
     };
     this.glmStreams.add(sink);
     const configured = Boolean(this.glm && this.glm.apiKey);
-    this.log('glm agent stream armed model=' + String(this.glm.model || DEFAULT_GLM_MODEL));
+    const effectiveModel = sanitizeModelForEndpoint(this.glm && this.glm.model, this.glm && this.glm.endpoint);
+    this.log('glm agent stream armed model=' + effectiveModel);
     const self = this;
     setTimeout(() => {
       const recent = self.glmHistory.slice(-16).map((item, idx) => ({
@@ -702,34 +716,54 @@ class AgentTransport {
     try {
       let response = null;
       let lastError = 'GLM HTTP 429';
+      const rawCfgModel = String((cfg && cfg.model) || '').trim();
+      if (isBigModelEndpoint(url) && rawCfgModel && rawCfgModel !== chain[0]) {
+        this.log(`glm self-healed stale non-GLM model=${rawCfgModel} -> ${chain[0]} on bigmodel endpoint`);
+      }
+      const hostTag = safeHost(url);
       for (let idx = 0; idx < chain.length; idx += 1) {
         const model = chain[idx];
-        response = await fetch(url, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: 'Bearer ' + cfg.apiKey,
-          },
-          body: JSON.stringify({
-            model,
-            messages,
-            stream: true,
-            temperature: 0.8,
-            max_tokens: maxTokens,
-            ...(model.includes('glm-4.5') ? { thinking: { type: 'disabled' } } : {}),
-          }),
-          signal: timeoutController.signal,
-        });
+        const t0 = Date.now();
+        try {
+          response = await fetch(url, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: 'Bearer ' + cfg.apiKey,
+            },
+            body: JSON.stringify({
+              model,
+              messages,
+              stream: true,
+              temperature: 0.8,
+              max_tokens: maxTokens,
+              ...(model.includes('glm-4.5') ? { thinking: { type: 'disabled' } } : {}),
+            }),
+            signal: timeoutController.signal,
+          });
+        } catch (netErr) {
+          const causeCode = (netErr && netErr.cause && netErr.cause.code) || (netErr && netErr.code) || '';
+          const errMsg = `GLM NET_ERR model=${model} host=${hostTag} ms=${Date.now() - t0} ${causeCode ? causeCode + ' ' : ''}${(netErr && netErr.message) || netErr}`;
+          this.log(errMsg);
+          lastError = errMsg;
+          if (timeoutController.signal.aborted) throw netErr;
+          if (idx < chain.length - 1) continue;
+          throw new Error(lastError);
+        }
         if (response.ok) {
-          if (idx > 0) this.log(`glm http 200 model=${model} (fallback from ${chain[0]})`);
-          else this.log(`glm http 200 model=${model}`);
+          const elapsed = Date.now() - t0;
+          if (idx > 0) this.log(`glm http 200 model=${model} host=${hostTag} ms=${elapsed} (fallback from ${chain[0]})`);
+          else this.log(`glm http 200 model=${model} host=${hostTag} ms=${elapsed}`);
           break;
         }
         const status = response.status;
         let errDetail = '';
-        try { errDetail = (await response.text()).slice(0, 160); } catch {}
-        lastError = `GLM HTTP ${status}` + (errDetail ? ` ${errDetail}` : '');
-        if ((status === 429 || status === 503) && idx < chain.length - 1) {
+        try { errDetail = (await response.text()).slice(0, 200); } catch {}
+        lastError = `GLM HTTP ${status} model=${model} host=${hostTag}` + (errDetail ? ` ${errDetail}` : '');
+        this.log('glm error: ' + lastError);
+        const retryable = status === 429 || status === 500 || status === 502 || status === 503 || status === 504
+          || (isBigModelEndpoint(url) && (status === 400 || status === 404));
+        if (retryable && idx < chain.length - 1) {
           this.log(`glm ${model} hit HTTP ${status}, switching to fallback ${chain[idx + 1]}`);
           continue;
         }

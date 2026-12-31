@@ -23,10 +23,15 @@ function scrubLogText(raw, maxLen = 380000) {
   return s;
 }
 
-function readTailLines(filePath, maxLines) {
+const DIAG_LIVE2D_NOISE_RE = /PAGE\[[01]\]\s+\[pet\]\s+(?:micro-face|behavior\s+(?:start|stop)|ambient(?:-big)?|point\s+|emotion\s+state|model\s+motion|motion\s+hold|cursor\s+feed\s+ok|foot\s+lock)/i;
+
+function readTailLines(filePath, maxLines, { filterNoise = true } = {}) {
   try {
     if (!fs.existsSync(filePath)) return '';
-    const lines = fs.readFileSync(filePath, 'utf8').split(/\r?\n/);
+    let lines = fs.readFileSync(filePath, 'utf8').split(/\r?\n/);
+    if (filterNoise) {
+      lines = lines.filter((l) => !DIAG_LIVE2D_NOISE_RE.test(l));
+    }
     return lines.slice(-maxLines).join('\n');
   } catch {
     return '';
