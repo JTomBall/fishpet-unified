@@ -13502,9 +13502,11 @@ if (document.readyState === 'loading') {
               if (res.binding) renderBindingUi(res.binding);
               if (codeInput) codeInput.value = '';
               const kb = res.sizeBytes ? (res.sizeBytes / 1024).toFixed(1) + ' KB' : '';
+              const lid = res.logId ? ` · 编号 ${res.logId}` : '';
+              const cleanTip = res.cleanedTempCount > 0 ? `（已自动清理 ${res.cleanedTempCount} 个旧诊断临时文件）` : '';
               if (res.uploaded) {
-                setStatus('is-ok', `✅ 双码绑定成功（${res.dualCode}）并已立即上传脱敏留档（${kb}），功能验证通过！`);
-                try { showSpeechBubble(`好耶！双码 ${res.dualCode} 绑定完成，验证日志也同步传好啦～`); } catch {}
+                setStatus('is-ok', `✅ 双码绑定成功（${res.dualCode}${lid}）并已立即上传脱敏留档（${kb}）${cleanTip}，功能验证通过！`);
+                try { showSpeechBubble(`好耶！双码 ${res.dualCode} 绑定完成，验证日志${lid}也同步传好啦～`); } catch {}
               } else {
                 setStatus('is-ok', `✅ 双码绑定成功（${res.dualCode}），但验证日志上传稍有波动：${res.uploadError || '请再点一次一键上传'}`);
               }
@@ -13520,8 +13522,10 @@ if (document.readyState === 'loading') {
             if (res && res.ok) {
               if (res.binding) renderBindingUi(res.binding);
               const kb = res.sizeBytes ? (res.sizeBytes / 1024).toFixed(1) + ' KB' : '';
-              setStatus('is-ok', `✅ 上传成功！已按双码归档（${res.dualCode || res.memberCode}${kb ? ' · ' + kb : ''}），开发者马上就能帮你看！`);
-              try { showSpeechBubble(`脱敏日志已经按双码 ${res.dualCode || res.memberCode} 传好啦～`); } catch {}
+              const lid = res.logId ? ` · 编号 ${res.logId}` : '';
+              const cleanTip = res.cleanedTempCount > 0 ? `，已顺手清理 ${res.cleanedTempCount} 个残留临时日志` : '';
+              setStatus('is-ok', `✅ 上传成功！已按双码归档（${res.dualCode || res.memberCode}${lid}${kb ? ' · ' + kb : ''}）${cleanTip}，开发者马上就能帮你看！`);
+              try { showSpeechBubble(`脱敏日志已经按双码 ${res.dualCode || res.memberCode}${lid} 传好啦～`); } catch {}
             } else {
               setStatus('is-err', '上传失败：' + ((res && res.error) || '网络异常，可点右侧「导出文件」手动发群'));
             }
@@ -13549,7 +13553,7 @@ if (document.readyState === 'loading') {
           const res = await window.pet.exportDiagLogsLocal({ note });
           if (res && res.ok) {
             const kb = res.sizeBytes ? (res.sizeBytes / 1024).toFixed(1) + ' KB' : '';
-            setStatus('is-ok', `📁 已导出脱敏日志到桌面并为你定位文件（${kb}），可直接拖进 QQ 群文件！`);
+            setStatus('is-ok', `📁 已导出脱敏日志到系统临时目录并为你定位（${kb}，绝不弄脏桌面；下次上传或重启会自动清理），可直接拖进 QQ 群文件！`);
           } else {
             setStatus('is-err', (res && res.error) || '导出失败');
           }

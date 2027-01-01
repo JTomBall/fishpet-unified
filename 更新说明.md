@@ -1,3 +1,12 @@
+# 2027.01.01（v1.30 诊断日志统一编号 LOG-XXXX + 导出不再占桌面 + 升级后自动清扫旧纠错残留日志）
+
+- **🏷️ 诊断日志全局连续编号（`LOG-XXXX`）打通客户端与 QQ 群（`app/diag_uploader.js`、`app/renderer.js`、`app/diag-rescue.ps1`）**：
+  - 桌宠客户端一键上传、双码绑定验证及离线救援上传均与 QQ 群文件归档共用同一套连续编号（`LOG-0001` 起续编），上传成功后直接在弹窗与气泡回显归档编号，排查精准定位不串号。
+- **🧹 导出改入系统临时目录 + 上传完即清 + 发版升级后自动清扫历史纠错残留 log（绝不碰用户数据库）**：
+  - 本地「导出文件」改写至系统 `%TEMP%\fishpet-diag-export`，彻底告别污染用户桌面；
+  - 每次上传成功、离线救援完成以及**更新至新版首次启动后**，自动扫描桌面（含 OneDrive 桌面）、下载目录（仅精确 `FishPet-Diag-*`）、`userData` 与 `%TEMP%`，精准清理历史纠错留下的 `FishPet-Diag-*.log` 及经内容特征校验的桌宠排障日志副本；
+  - 内置严格**用户数据库硬保护护栏**：`.json / .db / .sqlite / .ldb`、`user-accounts`、`chat-archive`、`backups`、`rollback-snapshots` 以及 `userData` 现役 `pet-boot.log` 全部绝对豁免，零误删风险。
+
 # 2026.12.31（v1.29 彻底修复统合版 GLM 模式零配置直连聊天与闲置看屏）
 
 - **💬 彻底修复统合版 GLM 模式「本地 GLM 正在准备…」无法聊天与 `glm-vision-key-unavailable` 问题（`app/glm_defaults.js`、`app/glm_agent_transport.js`、`app/ai_service.js`、`app/main.js`）**：

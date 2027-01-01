@@ -60,6 +60,81 @@ function Kill-StaleElectron {
   }
 }
 
+function Test-FishPetDiagSignature([string]$filePath) {
+  try {
+    $fi = Get-Item -LiteralPath $filePath -ErrorAction Stop
+    if (-not $fi -or $fi.Length -le 0 -or $fi.Length -gt 26214400) { return $false }
+    $fs = [System.IO.File]::OpenRead($filePath)
+    try {
+      $len = [Math]::Min(4096, [int]$fi.Length)
+      $buf = New-Object byte[] $len
+      $read = $fs.Read($buf, 0, $len)
+      $head = [System.Text.Encoding]::UTF8.GetString($buf, 0, $read)
+      return ($head -match '(?i)(===\s*FISHPET DIAGNOSTIC SNAPSHOT\s*===|FishPet Crash-Proof Diagnostic Log Uploader|PAGE\[[01]\]\s+\[pet\]|\b(?:pet-boot|pet-prefs|diag-log-|diag-bind|fishpet-sensor|lhm-fanctl|LibreHardwareMonitor|apply-patch|agy_bridge|glm_agent|unified_context_db|FishPet-Unified|FishPet-GLM)\b|\[boot\]\s)')
+    } finally {
+      $fs.Dispose()
+    }
+  } catch {
+    return $false
+  }
+}
+
+function Cleanup-StaleDiagTempFiles([string]$dataDir) {
+  $cleaned = 0
+  $strictRe = '(?i)^(?:FishPet-Diag-\d{8,14}(?:[-_][A-Za-z0-9_-]+)?(?:\s*\(\d+\))?\.(?:log|txt|zip|tmp)|fishpet-diag-[A-Za-z0-9._ -]+\.(?:log|txt|zip|tmp)|diag-(?:upload|export|bundle|rescue)-[A-Za-z0-9._ -]+\.(?:log|txt|tmp))$'
+  $legacyCopyRe = '(?i)^(?:pet-boot(?:\s*\(\d+\))?\.log(?:\.old|\s*\(\d+\)\.old)?|last-auto-restart(?:\s*\(\d+\))?\.log|diag-rescue(?:\s*\(\d+\))?\.(?:ps1|log|txt)|fishpet-rescue(?:\s*\(\d+\))?\.(?:ps1|log|txt)|(?:fishpet-debug|fishpet-crash|lhm-probe|lhm-write-test)(?:[-_][A-Za-z0-9._-]+)?\.(?:log|txt|tmp))$'
+  $protectedExtRe = '(?i)\.(?:json|db|sqlite|sqlite3|ldb|sst|wal|shm|jsonl|md|csv|tsv|xlsx|xls|pdf|png|jpe?g|gif|webp|mp3|wav|mp4|exe|msi|lnk|url)$'
+
+  $targets = @()
+  try { $targets += @{ dir = [Environment]::GetFolderPath('Desktop'); scope = 'desktop_or_temp' } } catch {}
+  try {
+    $homeDir = [Environment]::GetFolderPath('UserProfile')
+    if ($homeDir) {
+      $targets += @{ dir = (Join-Path $homeDir 'Desktop'); scope = 'desktop_or_temp' }
+      $targets += @{ dir = (Join-Path $homeDir 'OneDrive\Desktop'); scope = 'desktop_or_temp' }
+      $targets += @{ dir = (Join-Path $homeDir 'Downloads'); scope = 'strict_only' }
+    }
+  } catch {}
+  if ($dataDir) { $targets += @{ dir = $dataDir; scope = 'strict_only' } }
+  try {
+    $appData = [Environment]::GetFolderPath('ApplicationData')
+    if ($appData) {
+      foreach ($p in @('FishPet-Unified', 'FishPet-GLM', 'FishPet')) {
+        $targets += @{ dir = (Join-Path $appData $p); scope = 'strict_only' }
+      }
+    }
+  } catch {}
+  try {
+    $tmpRoot = [System.IO.Path]::GetTempPath()
+    $targets += @{ dir = (Join-Path $tmpRoot 'fishpet-diag-export'); scope = 'desktop_or_temp' }
+    $targets += @{ dir = $tmpRoot; scope = 'desktop_or_temp' }
+  } catch {}
+
+  $seen = @{}
+  foreach ($t in $targets) {
+    $d = $t.dir
+    if (-not $d -or -not (Test-Path -LiteralPath $d)) { continue }
+    $key = ([System.IO.Path]::GetFullPath($d)).ToLowerInvariant()
+    if ($seen.ContainsKey($key)) { continue }
+    $seen[$key] = $true
+    try {
+      Get-ChildItem -LiteralPath $d -File -ErrorAction SilentlyContinue | ForEach-Object {
+        if ($_.Name -match $protectedExtRe) { return }
+        $isMatch = ($_.Name -match $strictRe)
+        if (-not $isMatch -and $t.scope -eq 'desktop_or_temp' -and ($_.Name -match $legacyCopyRe)) {
+          $isMatch = Test-FishPetDiagSignature $_.FullName
+        }
+        if (-not $isMatch) { return }
+        try {
+          Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+          if (-not (Test-Path -LiteralPath $_.FullName)) { $cleaned++ }
+        } catch {}
+      }
+    } catch {}
+  }
+  return $cleaned
+}
+
 function Invoke-DiagUpload([string]$diagCode, [string]$srcTag) {
   $dataDir = Find-FishPetDataDir
   if (-not $dataDir) {
@@ -149,7 +224,10 @@ function Invoke-DiagUpload([string]$diagCode, [string]$srcTag) {
   try {
     $resp = Invoke-RestMethod -Uri ($RelayBase + '/relay/diag-upload') -Method Post -ContentType 'application/json; charset=utf-8' -Body $bytes -TimeoutSec 25
     if ($resp -and $resp.ok) {
-      Write-Host ("上传成功！归档编号: " + $resp.memberCode + " | 已私密送达作者排查（绝不进群聊）。") -ForegroundColor Green
+      $cleaned = Cleanup-StaleDiagTempFiles -dataDir $dataDir
+      $lid = if ($resp.logId) { " | 日志编号: " + $resp.logId } else { "" }
+      $cleanHint = if ($cleaned -gt 0) { " | 已自动清理 " + $cleaned + " 个残余临时日志文件" } else { "" }
+      Write-Host ("上传成功！成员: " + $resp.memberCode + $lid + $cleanHint + " | 已私密送达作者排查（绝不进群聊）。") -ForegroundColor Green
       return $true
     } else {
       Write-Host ("上传失败: " + ($resp.error)) -ForegroundColor Red

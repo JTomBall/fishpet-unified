@@ -2996,6 +2996,8 @@ function notifyNewAddonsToRenderer(opts = {}) {
 }
 
 const {
+  getDiagExportTempDir,
+  cleanupStaleDiagTempFiles,
   getDiagBindingState,
   bindAndVerifyDiagnosticDevice,
   uploadDiagnosticLogs,
@@ -3038,14 +3040,20 @@ ipcMain.handle('pet:diag-bind-and-verify', async (_event, payload) => {
     .filter((a) => a && a.installed)
     .map((a) => a.id);
   const verInfo = getPetVersionInfo();
+  let desktopDir = '';
+  let downloadsDir = '';
+  try { desktopDir = app.getPath('desktop'); } catch {}
+  try { downloadsDir = app.getPath('downloads'); } catch {}
   const res = await bindAndVerifyDiagnosticDevice({
     code: String(p.code || p.diagCode || '').trim(),
     note: String(p.note || '').trim(),
     addons: installedAddons,
     userDataDir: app.getPath('userData'),
+    desktopDir,
+    downloadsDir,
     clientVersion: (verInfo && verInfo.tag) || 'unified',
   });
-  log(`diag-bind-and-verify ok=${Boolean(res && res.ok)} dual=${(res && res.dualCode) || '-'} uploaded=${Boolean(res && res.uploaded)} err=${(res && res.error) || '-'}`);
+  log(`diag-bind-and-verify ok=${Boolean(res && res.ok)} dual=${(res && res.dualCode) || '-'} logId=${(res && res.logId) || '-'} cleaned=${(res && res.cleanedTempCount) || 0} uploaded=${Boolean(res && res.uploaded)} err=${(res && res.error) || '-'}`);
   return res;
 });
 ipcMain.handle('pet:diag-log-upload', async (_event, payload) => {
@@ -3054,15 +3062,21 @@ ipcMain.handle('pet:diag-log-upload', async (_event, payload) => {
     .filter((a) => a && a.installed)
     .map((a) => a.id);
   const verInfo = getPetVersionInfo();
+  let desktopDir = '';
+  let downloadsDir = '';
+  try { desktopDir = app.getPath('desktop'); } catch {}
+  try { downloadsDir = app.getPath('downloads'); } catch {}
   const res = await uploadDiagnosticLogs({
     diagCode: String(p.diagCode || '').trim(),
     note: String(p.note || '').trim(),
     addons: installedAddons,
     userDataDir: app.getPath('userData'),
+    desktopDir,
+    downloadsDir,
     clientVersion: (verInfo && verInfo.tag) || 'unified',
     source: 'settings-ui',
   });
-  log(`diag-log-upload ok=${Boolean(res && res.ok)} member=${(res && res.memberCode) || '-'} err=${(res && res.error) || '-'}`);
+  log(`diag-log-upload ok=${Boolean(res && res.ok)} logId=${(res && res.logId) || '-'} member=${(res && res.memberCode) || '-'} cleaned=${(res && res.cleanedTempCount) || 0} err=${(res && res.error) || '-'}`);
   return res;
 });
 ipcMain.handle('pet:diag-log-export', async (_event, payload) => {
@@ -3071,14 +3085,12 @@ ipcMain.handle('pet:diag-log-export', async (_event, payload) => {
     .filter((a) => a && a.installed)
     .map((a) => a.id);
   const verInfo = getPetVersionInfo();
-  let desktopDir = '';
-  try { desktopDir = app.getPath('desktop'); } catch {}
   const res = exportDiagnosticLogsLocal({
     userDataDir: app.getPath('userData'),
     clientVersion: (verInfo && verInfo.tag) || 'unified',
     note: String(p.note || '').trim(),
     addons: installedAddons,
-    destDir: desktopDir,
+    destDir: getDiagExportTempDir(),
   });
   if (res && res.ok && res.filePath) {
     try { shell.showItemInFolder(res.filePath); } catch {}
@@ -9462,6 +9474,30 @@ let _lifecycleShutdownSent = false;
 function triggerLifecycleBaselineLog(eventName, extra = {}) {
   try {
     const userDataDir = app.getPath('userData');
+    if (eventName === 'startup' && process.env.FISHPET_DRYRUN !== '1') {
+      try {
+        let desktopDir = '';
+        let downloadsDir = '';
+        try { desktopDir = app.getPath('desktop'); } catch {}
+        try { downloadsDir = app.getPath('downloads'); } catch {}
+        const curVer = (typeof getPetVersionInfo === 'function' && getPetVersionInfo().tag) || app.getVersion() || '';
+        const isPostReleaseSweep = Boolean(curVer && (!petPrefs || petPrefs.lastDiagLogSweepVersion !== curVer));
+        const c = cleanupStaleDiagTempFiles({
+          desktopDir,
+          downloadsDir,
+          userDataDir,
+          maxAgeMs: isPostReleaseSweep ? 0 : 30 * 60 * 1000,
+          includeLegacyTroubleshooting: true,
+        });
+        if (isPostReleaseSweep && petPrefs) {
+          petPrefs.lastDiagLogSweepVersion = curVer;
+          savePrefs();
+        }
+        if (c && c.cleanedCount > 0) {
+          log(`${isPostReleaseSweep ? `post-release(${curVer})` : 'startup'} cleaned ${c.cleanedCount} stale troubleshooting log file(s)`);
+        }
+      } catch {}
+    }
     if (shouldSkipOwnerLifecycle({ edition: 'unified', chatMode: activeChatMode, userDataDir })) {
       return Promise.resolve({ ok: true, skipped: 'owner-excluded' });
     }

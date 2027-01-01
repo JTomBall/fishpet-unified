@@ -7,6 +7,148 @@ const crypto = require('crypto');
 
 const DEFAULT_RELAY_URL = 'https://ajaymac-mini.tail0429d3.ts.net:8443';
 const BINDING_FILENAME = 'diag-binding.json';
+const DIAG_TEMP_FILE_RE = /^(?:FishPet-Diag-\d{8,14}(?:[-_][A-Za-z0-9_-]+)?(?:\s*\(\d+\))?\.(?:log|txt|zip|tmp)|fishpet-diag-[A-Za-z0-9._ -]+\.(?:log|txt|zip|tmp)|diag-(?:upload|export|bundle|rescue)-[A-Za-z0-9._ -]+\.(?:log|txt|tmp))$/i;
+const LEGACY_TROUBLESHOOT_COPY_RE = /^(?:pet-boot(?:\s*\(\d+\))?\.log(?:\.old|\s*\(\d+\)\.old)?|last-auto-restart(?:\s*\(\d+\))?\.log|diag-rescue(?:\s*\(\d+\))?\.(?:ps1|log|txt)|fishpet-rescue(?:\s*\(\d+\))?\.(?:ps1|log|txt)|(?:fishpet-debug|fishpet-crash|lhm-probe|lhm-write-test)(?:[-_][A-Za-z0-9._-]+)?\.(?:log|txt|tmp))$/i;
+const PROTECTED_USER_DB_EXT_RE = /\.(?:json|db|sqlite|sqlite3|ldb|sst|wal|shm|jsonl|md|csv|tsv|xlsx|xls|pdf|png|jpe?g|gif|webp|mp3|wav|mp4|exe|msi|lnk|url)$/i;
+const PROTECTED_USER_DIR_NAMES = new Set([
+  'user-accounts',
+  'chat-archive',
+  'backups',
+  'rollback-snapshots',
+  'persona-history',
+  'local storage',
+  'session storage',
+  'indexeddb',
+  'network',
+]);
+const FISHPET_DIAG_SIGNATURE_RE = /(?:===\s*FISHPET DIAGNOSTIC SNAPSHOT\s*===|FishPet Crash-Proof Diagnostic Log Uploader|PAGE\[[01]\]\s+\[pet\]|\b(?:pet-boot|pet-prefs|diag-log-|diag-bind|fishpet-sensor|lhm-fanctl|LibreHardwareMonitor|apply-patch|agy_bridge|glm_agent|unified_context_db|FishPet-Unified|FishPet-GLM)\b|\[boot\]\s)/i;
+
+function getDiagExportTempDir() {
+  const dir = path.join(os.tmpdir(), 'fishpet-diag-export');
+  try { fs.mkdirSync(dir, { recursive: true }); } catch {}
+  return dir;
+}
+
+function isProtectedUserDataPath(fullPath, fileName) {
+  if (!fileName || PROTECTED_USER_DB_EXT_RE.test(fileName)) return true;
+  const parts = String(fullPath || '').toLowerCase().split(/[\\/]+/);
+  for (const seg of parts) {
+    if (PROTECTED_USER_DIR_NAMES.has(seg)) return true;
+  }
+  return false;
+}
+
+function hasFishPetDiagSignature(fullPath) {
+  try {
+    const st = fs.statSync(fullPath);
+    if (!st.isFile() || st.size <= 0 || st.size > 25 * 1024 * 1024) return false;
+    const fd = fs.openSync(fullPath, 'r');
+    try {
+      const len = Math.min(4096, st.size);
+      const buf = Buffer.alloc(len);
+      const read = fs.readSync(fd, buf, 0, len, 0);
+      const head = buf.slice(0, read).toString('utf8');
+      return FISHPET_DIAG_SIGNATURE_RE.test(head);
+    } finally {
+      try { fs.closeSync(fd); } catch {}
+    }
+  } catch {
+    return false;
+  }
+}
+
+function cleanupStaleDiagTempFiles({
+  desktopDir = '',
+  downloadsDir = '',
+  userDataDir = '',
+  tempDir = '',
+  maxAgeMs = 0,
+  keepFilePath = '',
+  scanDesktop = true,
+  scanDownloads = true,
+  scanDefaultHomeDirs = true,
+  scanLegacyAppData = true,
+  includeLegacyTroubleshooting = true,
+} = {}) {
+  const cleanedFiles = [];
+  const keepNorm = keepFilePath ? path.resolve(String(keepFilePath)).toLowerCase() : '';
+  const now = Date.now();
+  const minAge = Math.max(0, Number(maxAgeMs) || 0);
+
+  // Each target carries a scope:
+  //   'desktop_or_temp' -> Tier 1 strict diag exports + Tier 2 signature-verified troubleshooting copies
+  //   'strict_only'     -> Tier 1 strict FishPet-Diag-* exports only (never touches active pet-boot.log or user DBs)
+  const targets = [];
+  if (scanDesktop) {
+    if (desktopDir) targets.push({ dir: desktopDir, scope: 'desktop_or_temp' });
+    if (scanDefaultHomeDirs) {
+      try {
+        const home = os.homedir();
+        if (home) {
+          targets.push({ dir: path.join(home, 'Desktop'), scope: 'desktop_or_temp' });
+          targets.push({ dir: path.join(home, 'OneDrive', 'Desktop'), scope: 'desktop_or_temp' });
+        }
+      } catch {}
+    }
+  }
+  if (scanDownloads) {
+    if (downloadsDir) targets.push({ dir: downloadsDir, scope: 'strict_only' });
+    else if (scanDefaultHomeDirs) {
+      try {
+        const dl = path.join(os.homedir(), 'Downloads');
+        if (fs.existsSync(dl)) targets.push({ dir: dl, scope: 'strict_only' });
+      } catch {}
+    }
+  }
+  if (userDataDir) {
+    targets.push({ dir: userDataDir, scope: 'strict_only' });
+  }
+  if (scanLegacyAppData && process.env.APPDATA) {
+    for (const prof of ['FishPet-Unified', 'FishPet-GLM', 'FishPet']) {
+      targets.push({ dir: path.join(process.env.APPDATA, prof), scope: 'strict_only' });
+    }
+  }
+  if (scanDefaultHomeDirs) {
+    targets.push({ dir: path.join(os.tmpdir(), 'fishpet-diag-export'), scope: 'desktop_or_temp' });
+  }
+  targets.push({ dir: tempDir || os.tmpdir(), scope: 'desktop_or_temp' });
+
+  const seenDirs = new Set();
+  for (const target of targets) {
+    if (!target || !target.dir) continue;
+    let absDir = '';
+    try { absDir = path.resolve(String(target.dir)); } catch { continue; }
+    const key = absDir.toLowerCase();
+    if (seenDirs.has(key) || !fs.existsSync(absDir)) continue;
+    seenDirs.add(key);
+
+    let entries = [];
+    try { entries = fs.readdirSync(absDir, { withFileTypes: true }); } catch { continue; }
+    for (const ent of entries) {
+      if (!ent || !ent.isFile()) continue;
+      const fullPath = path.join(absDir, ent.name);
+      if (keepNorm && fullPath.toLowerCase() === keepNorm) continue;
+      // Hard guard: never touch user databases, configs, memories, or protected folders
+      if (isProtectedUserDataPath(fullPath, ent.name)) continue;
+
+      let matched = DIAG_TEMP_FILE_RE.test(ent.name);
+      if (!matched && includeLegacyTroubleshooting && target.scope === 'desktop_or_temp' && LEGACY_TROUBLESHOOT_COPY_RE.test(ent.name)) {
+        matched = hasFishPetDiagSignature(fullPath);
+      }
+      if (!matched) continue;
+
+      try {
+        if (minAge > 0) {
+          const st = fs.statSync(fullPath);
+          if (now - Number(st.mtimeMs || 0) < minAge) continue;
+        }
+        fs.unlinkSync(fullPath);
+        cleanedFiles.push(fullPath);
+      } catch {}
+    }
+  }
+  return { cleanedCount: cleanedFiles.length, cleanedFiles };
+}
 
 function scrubLogText(raw, maxLen = 380000) {
   let s = String(raw || '');
@@ -177,6 +319,8 @@ async function uploadDiagnosticLogs({
   note = '',
   addons = [],
   userDataDir = '',
+  desktopDir = '',
+  downloadsDir = '',
   clientVersion = 'unknown',
   source = 'desktop-ui',
   trigger = 'manual',
@@ -230,8 +374,10 @@ async function uploadDiagnosticLogs({
       };
       saveDiagBindingState(userDataDir, updatedBinding);
     }
+    const cleanRes = cleanupStaleDiagTempFiles({ desktopDir, downloadsDir, userDataDir });
     return {
       ok: true,
+      logId: String(json.logId || ''),
       memberCode: resolvedMember,
       deviceId,
       dualCode: updatedBinding.dualCode || resolvedDual || resolvedMember,
@@ -239,6 +385,7 @@ async function uploadDiagnosticLogs({
       authMode: json.authMode,
       cabinetAction: json.cabinetAction,
       sizeBytes: json.sizeBytes,
+      cleanedTempCount: cleanRes.cleanedCount,
     };
   } catch (e) {
     return { ok: false, error: `网络上传失败：${(e && e.message) || e}` };
@@ -250,6 +397,8 @@ async function bindAndVerifyDiagnosticDevice({
   note = '',
   addons = [],
   userDataDir = '',
+  desktopDir = '',
+  downloadsDir = '',
   clientVersion = 'unknown',
   relayUrl = DEFAULT_RELAY_URL,
 } = {}) {
@@ -301,6 +450,8 @@ async function bindAndVerifyDiagnosticDevice({
     note: note || '双码绑定自动验证留档',
     addons,
     userDataDir,
+    desktopDir,
+    downloadsDir,
     clientVersion,
     source: 'bind-verify',
     trigger: 'bind_verify',
@@ -309,6 +460,7 @@ async function bindAndVerifyDiagnosticDevice({
 
   return {
     ok: true,
+    logId: (uploadRes && uploadRes.logId) || '',
     memberCode,
     deviceId,
     dualCode,
@@ -316,6 +468,7 @@ async function bindAndVerifyDiagnosticDevice({
     uploaded: Boolean(uploadRes && uploadRes.ok),
     sizeBytes: (uploadRes && uploadRes.sizeBytes) || 0,
     cabinetAction: (uploadRes && uploadRes.cabinetAction) || '',
+    cleanedTempCount: (uploadRes && uploadRes.cleanedTempCount) || 0,
     uploadError: uploadRes && !uploadRes.ok ? (uploadRes.error || 'upload-failed') : '',
   };
 }
@@ -329,10 +482,20 @@ function exportDiagnosticLogsLocal({
 } = {}) {
   try {
     const bundle = buildDiagnosticBundle({ userDataDir, clientVersion, source: 'local-export', note, addons });
-    const outDir = (destDir && fs.existsSync(destDir)) ? destDir : (userDataDir || os.tmpdir());
+    const outDir = (destDir && fs.existsSync(destDir)) ? destDir : getDiagExportTempDir();
+    fs.mkdirSync(outDir, { recursive: true });
     const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
     const filePath = path.join(outDir, `FishPet-Diag-${stamp}.log`);
     fs.writeFileSync(filePath, bundle.logText + '\n', 'utf8');
+    // 顺手清理临时导出目录里 10 分钟前的旧临时文件（绝不保留成堆旧日志）
+    cleanupStaleDiagTempFiles({
+      tempDir: outDir,
+      maxAgeMs: 10 * 60 * 1000,
+      keepFilePath: filePath,
+      scanDesktop: false,
+      scanDownloads: false,
+      scanLegacyAppData: false,
+    });
     return { ok: true, filePath, sizeBytes: Buffer.byteLength(bundle.logText, 'utf8') };
   } catch (e) {
     return { ok: false, error: (e && e.message) || String(e) };
@@ -402,6 +565,10 @@ async function uploadLifecycleLog({
 
 module.exports = {
   DEFAULT_RELAY_URL,
+  getDiagExportTempDir,
+  isProtectedUserDataPath,
+  hasFishPetDiagSignature,
+  cleanupStaleDiagTempFiles,
   scrubLogText,
   normalizeDeviceId,
   getOrCreateDeviceId,
